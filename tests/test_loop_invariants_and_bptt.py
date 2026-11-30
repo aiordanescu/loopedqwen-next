@@ -588,3 +588,168 @@ def test_deepinfra_template_and_verifier_suite(tmp_path: Path):
     }
     assert select_fp8_shard_filenames(wmap, mode="prelude", core_start=16) == ["model-00001.safetensors", "ple-00001.safetensors"]
     assert select_fp8_shard_filenames(wmap, mode="suffix", core_start=16) == ["model-00020.safetensors", "model-00060.safetensors"]
+
+
+def test_selective_fp8_multishard_prelude_suffix_loader(tmp_path: Path):
+    """Verify zero-meta selective FP8 loading (`prelude` -> anchor -> `suffix`) on exact `Qwen4ExpForConditionalGeneration` shard layout."""
+    import json
+    import safetensors.torch as st_torch
+    from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
+
+    # Use 128-divisible dims so `[128, 128]` FP8 block scales exercise the exact real H200 codepath!
+    torch.manual_seed(99)
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    cfg = Qwen4ExpTextConfig.from_dict(
+        {
+            "vocab_size": 96,
+            "hidden_size": 128,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "num_hidden_layers": 8,
+            "full_attention_interval": 4,
+            "layer_types": ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(8)],
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "hc_count": 4,
+            "hc_lowrank": 32,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 8,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 64,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_vocab_size_base": 64,
+            "make_ngram_vocab_size_divisible_by": 16,
+            "split_ngram_parts": 4,
+            "output_gate_type": "sigmoid",
+            "rope_parameters": {
+                "rope_theta": 10000.0,
+                "rope_type": "default",
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+            "eos_token_id": 2,
+            "bos_token_id": 1,
+            "pad_token_id": 0,
+        }
+    )
+    ref_lm = Qwen4ExpForCausalLM(cfg).to(torch.float32).eval()
+
+    # Quantize experts + PLE table into multi-shard `Qwen4ExpForConditionalGeneration` layout on disk
+    ckpt_dir = tmp_path / "fp8_ckpt"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    shard_pre: dict[str, torch.Tensor] = {}
+    shard_ple: dict[str, torch.Tensor] = {}
+    shard_suf: dict[str, torch.Tensor] = {}
+
+    def _quant128(w: torch.Tensor):
+        s_inv = (w.abs().amax() / 400.0).clamp_min(1e-5).reshape(1, 1).expand(w.shape[0] // 128, w.shape[1] // 128).contiguous()
+        q = (w / s_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        deq = q.float() * s_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        return q, s_inv.float(), deq
+
+    with torch.no_grad():
+        for lid in range(8):
+            dst = shard_pre if lid < 4 else shard_suf
+            exp = ref_lm.model.layers[lid].mlp.experts
+            for eid in range(4):
+                g_w, u_w = exp.gate_up_proj[eid].chunk(2, dim=0)
+                d_w = exp.down_proj[eid]
+                gq, gs, gdeq = _quant128(g_w)
+                uq, us, udeq = _quant128(u_w)
+                dq, ds, ddeq = _quant128(d_w)
+                # Write quantized values back into ref_lm so reference matches exact FP8 grid
+                exp.gate_up_proj[eid, :128].copy_(gdeq)
+                exp.gate_up_proj[eid, 128:].copy_(udeq)
+                exp.down_proj[eid].copy_(ddeq)
+                pfx = f"model.language_model.layers.{lid}.mlp.experts.{eid}"
+                dst[f"{pfx}.gate_proj.weight"] = gq
+                dst[f"{pfx}.gate_proj.weight_scale_inv"] = gs
+                dst[f"{pfx}.up_proj.weight"] = uq
+                dst[f"{pfx}.up_proj.weight_scale_inv"] = us
+                dst[f"{pfx}.down_proj.weight"] = dq
+                dst[f"{pfx}.down_proj.weight_scale_inv"] = ds
+
+            if ref_lm.model.layers[lid].ple is not None:
+                ng = ref_lm.model.layers[lid].ple.ple_embedding
+                emb_w = ng.ngram_embedding.weight
+                w_scale = (emb_w.abs().amax() / 400.0).clamp_min(1e-5).reshape(1)
+                emb_q = (emb_w / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                emb_w.copy_(emb_q.float() * w_scale)
+                chunks = torch.chunk(emb_q, 4, dim=0)
+                p_pfx = f"model.language_model.layers.{lid}.ple.ple_embedding"
+                for s_i, ch in enumerate(chunks):
+                    shard_ple[f"{p_pfx}.ngram_embedding.shard_{s_i}.weight"] = ch.contiguous()
+                shard_ple[f"{p_pfx}.ngram_embedding.weight_scale"] = w_scale.float()
+                shard_ple[f"{p_pfx}.layer_multipliers"] = ng.layer_multipliers
+                shard_ple[f"{p_pfx}.ngram_heads_offsets"] = ng.ngram_heads_offsets
+                shard_ple[f"{p_pfx}.ngram_heads_vocab_sizes"] = ng.ngram_heads_vocab_sizes
+
+        for k, v in list(ref_lm.state_dict().items()):
+            if ".mlp.experts." in k or ".ple_embedding." in k:
+                continue
+            if k == "lm_head.weight":
+                shard_suf[k] = v.clone()
+                continue
+            sub = k.removeprefix("model.")
+            full_k = f"model.language_model.{sub}"
+            if sub.startswith(("embed_tokens.", "layers.0.", "layers.1.", "layers.2.", "layers.3.")):
+                shard_pre[full_k] = v.clone()
+            else:
+                shard_suf[full_k] = v.clone()
+
+    st_torch.save_file(shard_pre, str(ckpt_dir / "prelude.safetensors"))
+    st_torch.save_file(shard_ple, str(ckpt_dir / "ple.safetensors"))
+    st_torch.save_file(shard_suf, str(ckpt_dir / "suffix.safetensors"))
+
+    wmap = {}
+    for k in shard_pre:
+        wmap[k] = "prelude.safetensors"
+    for k in shard_ple:
+        wmap[k] = "ple.safetensors"
+    for k in shard_suf:
+        wmap[k] = "suffix.safetensors"
+    (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
+    raw_tcfg = cfg.to_dict()
+    raw_tcfg["layer_types"] = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(8)]
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+                "text_config": raw_tcfg,
+            }
+        )
+    )
+
+    # Load ONLY prelude -> compute Boundary-4 anchor -> load ONLY suffix -> verify exact logits!
+    pre_lm = load_qwen4_fp8_causal_lm_selective(ckpt_dir, mode="prelude", core_start=4, compute_dtype=torch.float32, device="cpu")
+    pre_loop = LoopedQwen4Exp(pre_lm, LoopNextConfig(hidden_size=128, core_start=4, core_end=4, mixer_layers=(), coda_lora_layers=0, coda_lora_rank=0))
+
+    suf_lm = load_qwen4_fp8_causal_lm_selective(ckpt_dir, mode="suffix", core_start=4, compute_dtype=torch.float32, device="cpu", pin_layers="4-5")
+    suf_loop = LoopedQwen4Exp(suf_lm, LoopNextConfig(hidden_size=128, core_start=4, core_end=8, mixer_layers=(7,), lora_rank=4, mixer_rank=4, entry_rank=4, coda_lora_layers=0, coda_lora_rank=0))
+    suf_loop.unload_prelude_and_ple()
+
+    ids = torch.randint(3, 90, (1, 10), dtype=torch.long)
+    with torch.no_grad():
+        ref_out = ref_lm(ids).logits
+        anchor = pre_loop.produce_boundary_anchor(ids)
+        suf_h = suf_loop.forward_from_anchor(anchor, num_passes=2).last_hidden_state
+        suf_out = suf_loop.lm_head(suf_h)
+
+    assert torch.allclose(ref_out, suf_out, atol=1e-5, rtol=1e-5), (ref_out - suf_out).abs().max().item()

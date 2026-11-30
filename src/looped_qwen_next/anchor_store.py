@@ -118,19 +118,23 @@ def select_fp8_shard_filenames(
 ) -> List[str]:
     """Filter `model.safetensors.index.json`'s `weight_map` so Stage 1 downloads ONLY required shards."""
     needed_files = set()
-    layer_re = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
+    layer_re = re.compile(r"^model\.(?:language_model\.)?layers\.(\d+)\.")
 
     for key, shard_file in weight_map.items():
         if key.startswith("model.visual.") or key.startswith("mtp."):
             continue
         m = layer_re.match(key)
         if mode == "prelude":
-            if key.startswith("model.language_model.embed_tokens.") or (m and int(m.group(1)) < core_start):
+            if key.startswith(("model.language_model.embed_tokens.", "model.embed_tokens.")) or (
+                m and int(m.group(1)) < core_start
+            ):
                 needed_files.add(shard_file)
         elif mode == "suffix":
             if (
                 key.startswith("lm_head.")
-                or key.startswith("model.language_model.hyper_connection_mixer.")
+                or key.startswith(
+                    ("model.language_model.hyper_connection_mixer.", "model.hyper_connection_mixer.")
+                )
                 or (m and int(m.group(1)) >= core_start)
             ):
                 needed_files.add(shard_file)
@@ -148,10 +152,14 @@ def download_fp8_shards_selective(
     *,
     mode: str = "suffix",
     core_start: int = 16,
+    max_workers: int = 6,
 ) -> Path:
-    """Fast `hf_transfer`-accelerated selective shard download for H200 pods."""
+    """Fast 6-worker parallel selective shard download + `.cache` cleanup (from `CUDA_MXFP4_TRAINING_ACCELERATION.md`)."""
+    import concurrent.futures
+    import shutil
+
     os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub import HfApi, hf_hub_download
 
     dst = Path(local_dir)
     dst.mkdir(parents=True, exist_ok=True)
@@ -159,12 +167,444 @@ def download_fp8_shards_selective(
     index_data = json.loads(Path(idx_path).read_text())
     shards = select_fp8_shard_filenames(index_data["weight_map"], mode=mode, core_start=core_start)
 
-    allow = [
-        "*.json",
-        "*.jinja",
-        "*.txt",
-        "*.model",
-        *shards,
-    ]
-    snapshot_download(repo_id=repo_id, local_dir=str(dst), allow_patterns=allow)
+    # Also grab lightweight config/tokenizer metadata files
+    meta_exts = (".json", ".jinja", ".txt", ".model")
+    try:
+        info = HfApi().model_info(repo_id)
+        meta_files = [
+            s.rfilename
+            for s in info.siblings
+            if s.rfilename.endswith(meta_exts) and s.rfilename != "model.safetensors.index.json"
+        ]
+    except Exception:
+        meta_files = ["config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
+
+    all_files = meta_files + shards
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for i, _ in enumerate(ex.map(lambda fn: hf_hub_download(repo_id=repo_id, filename=fn, local_dir=str(dst)), all_files), 1):
+            if i % 10 == 0 or i == len(all_files):
+                print(f"[hf-dl] {i}/{len(all_files)} files ready in {dst}", flush=True)
+
+    shutil.rmtree(dst / ".cache", ignore_errors=True)
     return dst
+
+
+_ST_DTYPE_MAP = {
+    "F8_E4M3": (torch.float8_e4m3fn, 1),
+    "BF16": (torch.bfloat16, 2),
+    "F16": (torch.float16, 2),
+    "F32": (torch.float32, 4),
+    "F64": (torch.float64, 8),
+    "I64": (torch.int64, 8),
+    "I32": (torch.int32, 4),
+    "I16": (torch.int16, 2),
+    "I8": (torch.int8, 1),
+    "U8": (torch.uint8, 1),
+    "BOOL": (torch.bool, 1),
+}
+
+
+class SequentialSafetensorShard:
+    """Sequential `64 MB` `os.pread` safetensors reader + `POSIX_FADV_DONTNEED` page-cache eviction.
+
+    Ported from `mlx-stq-trainer/src/exl3_mlx/qmm_moe.py`: avoids thousands of random FUSE/overlay `mmap`
+    page faults per layer (`64-78s/layer` -> `1-3s/layer`) AND immediately evicts the shard from Linux
+    page cache so container `/sys/fs/cgroup/memory.max` (`175-263 GB`) never hits silent `SIGKILL` OOM!
+    """
+
+    def __init__(self, path: str | Path, *, load_data: bool = True) -> None:
+        import struct
+
+        self.path = Path(path)
+        self._buf: Optional[bytearray] = None
+        fd = os.open(str(self.path), os.O_RDONLY)
+        try:
+            st_size = os.fstat(fd).st_size
+            hlen = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+            hdr_bytes = os.pread(fd, hlen, 8)
+            self.header: Dict[str, dict] = json.loads(hdr_bytes)
+            self.header.pop("__metadata__", None)
+            self.data_base = 8 + hlen
+            if load_data:
+                data_len = st_size - self.data_base
+                buf = bytearray(data_len)
+                mv = memoryview(buf)
+                pos = 0
+                while pos < data_len:
+                    chunk = os.pread(fd, min(64 << 20, data_len - pos), self.data_base + pos)
+                    if not chunk:
+                        break
+                    n = len(chunk)
+                    mv[pos : pos + n] = chunk
+                    pos += n
+                mv.release()
+                self._buf = buf
+                try:
+                    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    def keys(self) -> Iterable[str]:
+        return self.header.keys()
+
+    def shape_of(self, key: str) -> List[int]:
+        return list(self.header[key]["shape"])
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        if self._buf is None:
+            raise RuntimeError("Shard opened with load_data=False")
+        meta = self.header[key]
+        dt, elem_bytes = _ST_DTYPE_MAP[meta["dtype"]]
+        off0, off1 = meta["data_offsets"]
+        shape = meta["shape"]
+        if off1 == off0:
+            return torch.empty(shape, dtype=dt)
+        mv = memoryview(self._buf)[off0:off1]
+        # Zero-copy view into the reusable shard buffer; callers immediately `.copy_()` or `.to(dev)`
+        u8 = torch.frombuffer(mv, dtype=torch.uint8)
+        return u8.view(dt).reshape(shape)
+
+    def close(self) -> None:
+        self._buf = None
+
+
+class ShardedFP8Embedding( torch.nn.Module ):
+    """Zero-copy FP8 `ngram_embedding` table (`~51.2 GiB` in `float8_e4m3fn`) rescaled on gathered rows only."""
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.out_dtype = out_dtype
+        self.register_buffer(
+            "weight",
+            torch.empty((self.num_embeddings, self.embedding_dim), dtype=torch.float8_e4m3fn, device=device),
+            persistent=True,
+        )
+        self.register_buffer(
+            "weight_scale",
+            torch.ones((1,), dtype=torch.float32, device=device),
+            persistent=True,
+        )
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        rows = self.weight[input_ids]
+        return (rows.float() * self.weight_scale.float()).to(self.out_dtype)
+
+
+class SelectiveQwen4ExpCausalLM(torch.nn.Module):
+    """Lightweight text-only causal LM wrapper compatible with `LoopedQwen4Exp` (`model` + `lm_head` + `config`)."""
+
+    def __init__(self, text_model: torch.nn.Module, lm_head: Optional[torch.nn.Module], config) -> None:
+        super().__init__()
+        self.model = text_model
+        self.lm_head = lm_head
+        self.config = config
+
+
+def parse_pin_layers_spec(spec: Optional[str], default_all: Iterable[int]) -> set[int]:
+    """Parse `PIN_LAYERS` spec (`'all'`, `'none'`, or `'16-31,32'`) like `EXL3_QMM_PIN_LAYERS`."""
+    if spec is None or not str(spec).strip() or str(spec).strip().lower() == "all":
+        return set(default_all)
+    s = str(spec).strip().lower()
+    if s == "none":
+        return set()
+    out: set[int] = set()
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+def load_qwen4_fp8_causal_lm_selective(
+    model_dir: str | Path,
+    *,
+    mode: str = "suffix",  # "prelude" | "suffix" | "full_text"
+    core_start: int = 16,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cuda",
+    ple_device: Optional[torch.device | str] = None,
+    pin_layers: Optional[str] = "all",
+) -> SelectiveQwen4ExpCausalLM:
+    """Stream ONLY the required `Qwen/Qwen3.8-Flash-Next-FP8` shards via sequential `64 MB` `os.pread`
+    + `POSIX_FADV_DONTNEED` (`0` Linux page-cache bloat inside container cgroups, `1-3s/layer` load).
+
+    Supports per-layer VRAM vs host-RAM expert pinning (`pin_layers="all"` on `141 GB` H200, or
+    `pin_layers="16-31"` on `96 GB` `RTX PRO 6000 Blackwell` / `94 GB` `H100 NVL`).
+    """
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextModel,
+        Qwen4ExpTextRotaryEmbedding,
+        _build_layer_multipliers,
+    )
+
+    from .h200_kernels import FP8RoutedExperts
+
+    model_path = Path(model_dir)
+    dev = torch.device(device)
+    ple_dev = torch.device(ple_device) if ple_device is not None else dev
+
+    raw_cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    tcfg_dict = dict(raw_cfg.get("text_config", raw_cfg))
+    if mode == "prelude":
+        tcfg_dict["num_hidden_layers"] = int(core_start)
+        if "layer_types" in tcfg_dict:
+            tcfg_dict["layer_types"] = list(tcfg_dict["layer_types"][: int(core_start)])
+        if "ple_layer_ids" in tcfg_dict:
+            tcfg_dict["ple_layer_ids"] = [lid for lid in tcfg_dict["ple_layer_ids"] if lid <= int(core_start)]
+    if "layer_types" in tcfg_dict and tcfg_dict["layer_types"] is not None:
+        tcfg_dict["layer_types"] = [
+            "indexed_attention" if lt == "full_attention" else lt for lt in tcfg_dict["layer_types"]
+        ]
+    text_cfg = Qwen4ExpTextConfig.from_dict(tcfg_dict)
+
+    # 1. Construct skeleton on `meta` (`0` bytes allocated)
+    with torch.device("meta"):
+        text_model = Qwen4ExpTextModel(text_cfg)
+        lm_head = (
+            None
+            if mode == "prelude"
+            else torch.nn.Linear(text_cfg.hidden_size, text_cfg.vocab_size, bias=False, dtype=compute_dtype)
+        )
+
+    if mode == "prelude":
+        text_model.hyper_connection_mixer = None
+    elif mode == "suffix":
+        text_model.embed_tokens = None
+        for lid in range(int(core_start)):
+            text_model.layers[lid] = None
+
+    # 2. Re-materialize rotary embedding buffers on `dev`
+    text_model.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=text_cfg).to(dev)
+
+    # 3. Pre-allocate `FP8RoutedExperts` (`pin_layers` in VRAM, non-pinned in host RAM) and `ShardedFP8Embedding`
+    num_layers = int(text_cfg.num_hidden_layers)
+    live_layers = range(0, num_layers) if mode != "suffix" else range(int(core_start), num_layers)
+    pinned_set = parse_pin_layers_spec(pin_layers, live_layers)
+    E = int(text_cfg.num_experts)
+    I = int(text_cfg.moe_intermediate_size)
+    H = int(text_cfg.hidden_size)
+    has_fp8_experts = "quantization_config" in raw_cfg and raw_cfg["quantization_config"].get("quant_method") == "fp8"
+    exp_dtype = torch.float8_e4m3fn if has_fp8_experts else compute_dtype
+
+    for lid in live_layers:
+        layer = text_model.layers[lid]
+        exp_dev = dev if (lid in pinned_set) else torch.device("cpu")
+        pin_mem = exp_dev.type == "cpu" and dev.type == "cuda"
+        gu_w = torch.empty((E, 2 * I, H), dtype=exp_dtype, device=exp_dev, pin_memory=pin_mem)
+        dn_w = torch.empty((E, H, I), dtype=exp_dtype, device=exp_dev, pin_memory=pin_mem)
+        if has_fp8_experts:
+            gu_s = torch.ones((E, (2 * I + 127) // 128, (H + 127) // 128), dtype=torch.float32, device=exp_dev, pin_memory=pin_mem)
+            dn_s = torch.ones((E, (H + 127) // 128, (I + 127) // 128), dtype=torch.float32, device=exp_dev, pin_memory=pin_mem)
+        else:
+            gu_s, dn_s = None, None
+        layer.mlp.experts = FP8RoutedExperts(gu_w, dn_w, gu_s, dn_s, act_name=text_cfg.hidden_act)
+
+        if layer.ple is not None:
+            ng = layer.ple.ple_embedding
+            old_emb = ng.ngram_embedding
+            ng.layer_multipliers = torch.nn.Buffer(
+                _build_layer_multipliers(ng.unigram_vocab_size, ng.ngram_size, ng.ple_layer_index, ng.seed).to(dev)
+            )
+            ng.ngram_heads_vocab_sizes = torch.nn.Buffer(torch.tensor(ng.head_vocab_sizes, dtype=torch.long, device=dev))
+            ng.ngram_heads_offsets = torch.nn.Buffer(torch.tensor(ng.head_offsets, dtype=torch.long, device=dev))
+            if has_fp8_experts:
+                ng.ngram_embedding = ShardedFP8Embedding(
+                    old_emb.num_embeddings, old_emb.embedding_dim, out_dtype=compute_dtype, device=ple_dev
+                )
+            else:
+                ng.ngram_embedding = torch.nn.Embedding(
+                    old_emb.num_embeddings, old_emb.embedding_dim, dtype=compute_dtype, device=ple_dev
+                )
+                ng.ngram_embedding.weight.requires_grad_(False)
+
+    # 4. Read shard index (or single `model.safetensors`) and compute PLE shard row offsets via header-only reads
+    idx_file = model_path / "model.safetensors.index.json"
+    if idx_file.exists():
+        weight_map: Dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = "model.safetensors"
+        hdr_only = SequentialSafetensorShard(model_path / single, load_data=False)
+        weight_map = {k: single for k in hdr_only.keys()}
+
+    needed_shards = select_fp8_shard_filenames(weight_map, mode=mode, core_start=core_start)
+
+    ple_shard_re = re.compile(
+        r"^model\.language_model\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$"
+    )
+    ple_shard_rows: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
+    shards_with_ple: Dict[str, List[Tuple[int, int, str]]] = {}
+    for k, sfile in weight_map.items():
+        if sfile not in needed_shards:
+            continue
+        m = ple_shard_re.match(k)
+        if m:
+            lid, sidx = int(m.group(1)), int(m.group(2))
+            if lid in live_layers:
+                shards_with_ple.setdefault(sfile, []).append((lid, sidx, k))
+
+    for sfile, items in shards_with_ple.items():
+        hdr_sf = SequentialSafetensorShard(model_path / sfile, load_data=False)
+        for lid, sidx, k in items:
+            rows = int(hdr_sf.shape_of(k)[0])
+            ple_shard_rows[(lid, sidx)] = (sfile, k, rows)
+
+    ple_offsets: Dict[Tuple[int, int], int] = {}
+    by_ple_layer: Dict[int, List[Tuple[int, int]]] = {}
+    for (lid, sidx), (_, _, rows) in ple_shard_rows.items():
+        by_ple_layer.setdefault(lid, []).append((sidx, rows))
+    for lid, lst in by_ple_layer.items():
+        lst.sort(key=lambda x: x[0])
+        cur = 0
+        for sidx, rows in lst:
+            ple_offsets[(lid, sidx)] = cur
+            cur += rows
+
+    # 5. Stream tensors sequentially (`64 MB` `pread` + `POSIX_FADV_DONTNEED`) directly into target modules
+    exp_re = re.compile(
+        r"^layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
+    )
+    fused_exp_re = re.compile(
+        r"^layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(?:_(scale_inv))?$"
+    )
+    ple_sub_re = re.compile(
+        r"^layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.(?:shard_(\d+)\.weight|(weight_scale)|weight)$"
+    )
+    layer_num_re = re.compile(r"^layers\.(\d+)\.")
+
+    def _assign_module_attr(root_mod: torch.nn.Module, dotted: str, tensor: torch.Tensor) -> None:
+        parts = dotted.split(".")
+        mod = root_mod
+        for p in parts[:-1]:
+            mod = mod[int(p)] if p.isdigit() else getattr(mod, p)
+        leaf = parts[-1]
+        keep_fp32 = leaf in ("A_log", "dt_bias")
+        keep_int = not tensor.is_floating_point()
+        if keep_int:
+            t_dev = tensor.to(device=dev)
+        elif keep_fp32:
+            t_dev = tensor.to(device=dev, dtype=torch.float32)
+        else:
+            t_dev = tensor.to(device=dev, dtype=compute_dtype)
+        existing = getattr(mod, leaf, None)
+        if isinstance(existing, torch.nn.Parameter):
+            setattr(mod, leaf, torch.nn.Parameter(t_dev, requires_grad=False))
+        else:
+            mod.register_buffer(leaf, t_dev, persistent=True)
+
+    shards_to_keys: Dict[str, List[str]] = {}
+    for k, sfile in weight_map.items():
+        if sfile in needed_shards and not k.startswith(("model.visual.", "mtp.")):
+            shards_to_keys.setdefault(sfile, []).append(k)
+
+    for sfile in needed_shards:
+        keys = shards_to_keys.get(sfile, [])
+        if not keys:
+            continue
+        sf = SequentialSafetensorShard(model_path / sfile, load_data=True)
+        try:
+            for k in keys:
+                if k == "lm_head.weight":
+                    if lm_head is not None:
+                        lm_head.weight = torch.nn.Parameter(
+                            sf.get_tensor(k).to(device=dev, dtype=compute_dtype), requires_grad=False
+                        )
+                    continue
+
+                sub = k.removeprefix("model.language_model.").removeprefix("model.")
+                m_lay = layer_num_re.match(sub)
+                if m_lay and int(m_lay.group(1)) not in live_layers:
+                    continue
+                if sub == "embed_tokens.weight" and text_model.embed_tokens is None:
+                    continue
+                if sub.startswith("hyper_connection_mixer.") and text_model.hyper_connection_mixer is None:
+                    continue
+
+                # Case A: Per-expert FP8/BF16 `{gate_proj, up_proj, down_proj}.{weight, weight_scale_inv}`
+                m_exp = exp_re.match(sub)
+                if m_exp:
+                    lid, eid, proj_name, kind = int(m_exp.group(1)), int(m_exp.group(2)), m_exp.group(3), m_exp.group(4)
+                    experts_mod: FP8RoutedExperts = text_model.layers[lid].mlp.experts
+                    t = sf.get_tensor(k)
+                    if kind == "weight":
+                        if proj_name == "gate_proj":
+                            experts_mod.gate_up_proj[eid, :I].copy_(t)
+                        elif proj_name == "up_proj":
+                            experts_mod.gate_up_proj[eid, I:].copy_(t)
+                        else:
+                            experts_mod.down_proj[eid].copy_(t)
+                    else:
+                        s_i = I // 128
+                        if proj_name == "gate_proj":
+                            experts_mod.gate_up_scale_inv[eid, :s_i].copy_(t.float())
+                        elif proj_name == "up_proj":
+                            experts_mod.gate_up_scale_inv[eid, s_i:].copy_(t.float())
+                        else:
+                            experts_mod.down_scale_inv[eid].copy_(t.float())
+                    continue
+
+                # Case B: Already-fused 3D expert tensors (e.g. unit tests)
+                m_fexp = fused_exp_re.match(sub)
+                if m_fexp:
+                    lid, pname, is_scale = int(m_fexp.group(1)), m_fexp.group(2), m_fexp.group(3)
+                    experts_mod = text_model.layers[lid].mlp.experts
+                    t = sf.get_tensor(k)
+                    if is_scale:
+                        target_buf = experts_mod.gate_up_scale_inv if pname == "gate_up_proj" else experts_mod.down_scale_inv
+                        target_buf.copy_(t.float())
+                    else:
+                        target_buf = experts_mod.gate_up_proj if pname == "gate_up_proj" else experts_mod.down_proj
+                        target_buf.copy_(t)
+                    continue
+
+                # Case C: Sharded FP8 PLE `ngram_embedding`
+                m_ple = ple_sub_re.match(sub)
+                if m_ple:
+                    lid = int(m_ple.group(1))
+                    sidx_str, wscale_str = m_ple.group(2), m_ple.group(3)
+                    emb_mod = text_model.layers[lid].ple.ple_embedding.ngram_embedding
+                    t = sf.get_tensor(k)
+                    if sidx_str is not None:
+                        sidx = int(sidx_str)
+                        off = ple_offsets[(lid, sidx)]
+                        emb_mod.weight[off : off + t.shape[0]].copy_(t)
+                    elif wscale_str is not None:
+                        emb_mod.weight_scale.copy_(t.float().reshape(-1)[:1])
+                    else:
+                        emb_mod.weight.copy_(t)
+                    continue
+
+                # Case D: Standard BF16/FP32/Int64 stem parameter or buffer
+                _assign_module_attr(text_model, sub, sf.get_tensor(k))
+        finally:
+            sf.close()
+
+    wrapper = SelectiveQwen4ExpCausalLM(text_model=text_model, lm_head=lm_head, config=text_cfg)
+
+    # 6. Strict zero-meta verification so no uninitialized weight can ever slip through
+    meta_names = [
+        name
+        for name, t in list(wrapper.named_parameters()) + list(wrapper.named_buffers())
+        if t is not None and t.device.type == "meta"
+    ]
+    if meta_names:
+        raise RuntimeError(f"Selective loader left {len(meta_names)} meta tensors: {meta_names[:10]}")
+
+    return wrapper

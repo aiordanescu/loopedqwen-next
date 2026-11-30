@@ -194,10 +194,12 @@ def block_sparse_qsa_attention(
     sel: QSASelection,
     scaling: float,
     *,
-    q_chunk_size: int = 256,
+    q_chunk_size: int = 0,
     dense_threshold: int = 2560,
 ) -> torch.Tensor:
     """Compute QSA attention `[B, S, Hq, Dh]` in `O(S * budget)` memory & FLOPs without dense `S^2` allocation."""
+    if q_chunk_size <= 0:
+        q_chunk_size = 1024 if query.is_cuda else 256
     bsz, h_q, seq_len, head_dim = query.shape
     h_kv = key.shape[1]
     kv_len = key.shape[2]
@@ -726,14 +728,35 @@ class FP8RoutedExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        target_dev = hidden_states.device
+        gu_p = self.gate_up_proj if self.gate_up_proj.device == target_dev else self.gate_up_proj.to(target_dev, non_blocking=True)
+        dn_p = self.down_proj if self.down_proj.device == target_dev else self.down_proj.to(target_dev, non_blocking=True)
+        gu_s = (
+            None
+            if self.gate_up_scale_inv is None
+            else (
+                self.gate_up_scale_inv
+                if self.gate_up_scale_inv.device == target_dev
+                else self.gate_up_scale_inv.to(target_dev, non_blocking=True)
+            )
+        )
+        dn_s = (
+            None
+            if self.down_scale_inv is None
+            else (
+                self.down_scale_inv
+                if self.down_scale_inv.device == target_dev
+                else self.down_scale_inv.to(target_dev, non_blocking=True)
+            )
+        )
         return FrozenFP8GroupedMoEFn.apply(
             hidden_states,
             top_k_weights,
             top_k_index,
-            self.gate_up_proj,
-            self.gate_up_scale_inv,
-            self.down_proj,
-            self.down_scale_inv,
+            gu_p,
+            gu_s,
+            dn_p,
+            dn_s,
             self.act_name,
         )
 

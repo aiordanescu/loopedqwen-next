@@ -297,7 +297,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--warmup-steps", type=int, default=25)
     ap.add_argument("--lam-kl", type=float, default=0.20)
     ap.add_argument("--lam-stop", type=float, default=0.15)
-    ap.add_argument("--stop-token-ids", type=str, default="151668,151645", help="Comma-separated </think>, <|im_end|> ids")
+    ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
     ap.add_argument("--train-passes", type=str, default="2,3,4", help="Pass depths sampled during SFT")
     ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
     ap.add_argument("--core-start", type=int, default=16)
@@ -306,6 +306,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--abort-check-step", type=int, default=75)
     ap.add_argument("--abort-min-loop-gain", type=float, default=0.01)
+    ap.add_argument("--pin-layers", type=str, default="auto", help="VRAM-pinned expert layers ('auto', 'all', or e.g. '16-31' for 96GB GPUs)")
     ap.add_argument("--run-h200-gate", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args()
@@ -322,14 +323,24 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_file = out_dir / "metrics.jsonl"
 
-    from transformers import AutoModelForCausalLM
+    from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
-    base_lm = AutoModelForCausalLM.from_pretrained(
+    vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
+    pin_spec = args.pin_layers
+    if pin_spec == "auto":
+        # >=125 GiB H200/B200 pins all 32 suffix layers (87.9 GiB, ~53 GiB free); 90-110 GiB RTX PRO 6000 / H100 NVL
+        # pins looped core L16..31 (40.2 GiB + 9 GiB stem = 49.2 GiB, ~45 GiB free) per CUDA_MXFP4_TRAINING_ACCELERATION.md!
+        pin_spec = "all" if (device.type != "cuda" or vram_gib >= 125.0) else f"{args.core_start}-{args.core_end - 1}"
+    print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} pin_layers={pin_spec}", flush=True)
+
+    base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
-        torch_dtype=torch.bfloat16,
-        device_map=None,
-        low_cpu_mem_usage=True,
-    ).to(device)
+        mode="suffix",
+        core_start=args.core_start,
+        compute_dtype=torch.bfloat16,
+        device=device,
+        pin_layers=pin_spec,
+    )
 
     mixer_layers = tuple(int(x) for x in args.mixer_layers.split(",") if x.strip())
     pass_choices = [int(x) for x in args.train_passes.split(",") if x.strip()]
@@ -451,7 +462,7 @@ def main() -> None:
 
         with log_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row_log) + "\n")
-        if step % 5 == 0 or step == 1:
+        if step % 2 == 0 or step == 1:
             print(json.dumps(row_log), flush=True)
 
 

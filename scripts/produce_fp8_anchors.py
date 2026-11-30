@@ -44,8 +44,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--anchor-store", type=str, required=True)
     ap.add_argument("--core-start", type=int, default=16)
     ap.add_argument("--max-seq-len", type=int, default=24576)
-    ap.add_argument("--think-start-id", type=int, default=151667)
-    ap.add_argument("--think-end-id", type=int, default=151668)
+    ap.add_argument("--think-start-id", type=int, default=248068)
+    ap.add_argument("--think-end-id", type=int, default=248069)
     return ap.parse_args()
 
 
@@ -53,32 +53,38 @@ def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
-    cfg = AutoConfig.from_pretrained(args.model_path)
-    text_cfg = getattr(cfg, "text_config", cfg)
-    # Truncate model config to `core_start` layers BEFORE loading so `L16..47` (`88 GiB`) are never allocated!
-    text_cfg.num_hidden_layers = int(args.core_start)
-    if hasattr(text_cfg, "layer_types"):
-        text_cfg.layer_types = list(text_cfg.layer_types[: args.core_start])
+    # Auto-detect VRAM: on >=115 GB H200/B200 keep 51.2 GiB PLE in HBM (`~95.7 GiB`); on 80-96 GB GPUs (`RTX PRO 6000` / `H100 NVL`)
+    # keep PLE in host RAM (`~44.5 GiB` VRAM) so Prelude runs cleanly on ANY >=80 GB GPU!
+    vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
+    ple_dev = device if (device.type != "cuda" or vram_gib >= 115.0) else torch.device("cpu")
+    print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} ple_device={ple_dev}", flush=True)
 
-    base_lm = AutoModelForCausalLM.from_pretrained(
+    base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
-        config=cfg,
-        torch_dtype=torch.bfloat16,
-        low_cpu_mem_usage=True,
-    ).to(device)
-    base_lm.eval()
+        mode="prelude",
+        core_start=args.core_start,
+        compute_dtype=torch.bfloat16,
+        device=device,
+        ple_device=ple_dev,
+    )
+    loop_cfg = LoopNextConfig(
+        core_start=args.core_start,
+        core_end=args.core_start,
+        mixer_layers=(),
+        coda_lora_layers=0,
+        coda_lora_rank=0,
+    )
+    model = LoopedQwen4Exp(base_lm, loop_cfg)
+    model.eval()
 
-    # Build lightweight Prelude-only wrapper (`core_start == num_hidden_layers` bypasses core/coda wrapping)
     store = BoundaryAnchorStore(args.anchor_store)
     existing = {m.row_id for m in store.entries()}
 
     t0 = time.perf_counter()
     total_tok = 0
     written = 0
-
-    text_model = base_lm.model.language_model if hasattr(base_lm.model, "language_model") else base_lm.model
 
     with torch.no_grad():
         for line in Path(args.rows_jsonl).read_text().splitlines():
@@ -93,20 +99,7 @@ def main() -> None:
             prompt_len = min(int(row["prompt_len"]), len(ids_list))
             input_ids = torch.tensor(ids_list, dtype=torch.long, device=device).unsqueeze(0)
 
-            # Run exact Prelude `0 .. core_start - 1` (embed + PLE + 4 macro-blocks)
-            embeds = text_model.embed_tokens(input_ids)
-            pos = torch.arange(input_ids.shape[1], device=device, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1)
-            pos_emb = text_model.rotary_emb(embeds, pos)
-            stream_h = embeds.repeat(1, 1, text_model.config.hc_count)
-            for lid in range(args.core_start):
-                stream_h = text_model.layers[lid](
-                    stream_h,
-                    position_embeddings=pos_emb,
-                    attention_mask=None,
-                    conv_mask=None,
-                    cache=None,
-                    ple_input_ids=input_ids,
-                )
+            stream_h = model.produce_boundary_anchor(input_ids)
 
             think_mask = compute_think_token_mask(
                 input_ids.squeeze(0).cpu(), args.think_start_id, args.think_end_id, prompt_len
@@ -122,7 +115,7 @@ def main() -> None:
             )
             total_tok += len(ids_list)
             written += 1
-            if written % 50 == 0:
+            if written % 20 == 0 or written == 1:
                 dt = time.perf_counter() - t0
                 print(
                     json.dumps(

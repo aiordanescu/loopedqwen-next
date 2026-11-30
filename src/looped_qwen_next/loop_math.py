@@ -66,8 +66,8 @@ class LoopNextConfig:
 
     def __post_init__(self) -> None:
         self.mixer_layers = tuple(int(x) for x in self.mixer_layers)
-        if self.core_start <= 0 or self.core_start >= self.core_end:
-            raise ValueError(f"Require 0 < core_start < core_end, got {self.core_start}..{self.core_end}")
+        if self.core_start <= 0 or self.core_start > self.core_end:
+            raise ValueError(f"Require 0 < core_start <= core_end, got {self.core_start}..{self.core_end}")
         if self.num_passes < 1:
             raise ValueError("num_passes must be >= 1")
         if self.max_passes < 2:
@@ -590,7 +590,7 @@ def chunked_head_ce_kl_stop(
     stop_mask: Optional[torch.Tensor] = None,
     stop_token_ids: Sequence[int] = (),
     kl_topk: int = 128,
-    chunk_tokens: int = 1024,
+    chunk_tokens: int = 2048,
 ) -> Dict[str, torch.Tensor]:
     """Flatten & compact valid (`targets != -100`) positions BEFORE `lm_head`, then run chunked loss."""
     flat_targets = targets.reshape(-1)

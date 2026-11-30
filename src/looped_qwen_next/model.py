@@ -227,7 +227,11 @@ class LoopedQwen4Exp(nn.Module):
             if layer is not None and not isinstance(layer.mlp.experts, FP8RoutedExperts):
                 layer.mlp.experts = FP8RoutedExperts.from_hf_experts(layer.mlp.experts)
 
-        dev = self.lm_head.weight.device
+        dev = (
+            self.lm_head.weight.device
+            if self.lm_head is not None
+            else next(self.text_model.parameters()).device
+        )
 
         # 3. Build 4-stream WorkspaceEntry + macro-block CrossPassMixers
         self.workspace_entry = FourStreamWorkspaceEntry(

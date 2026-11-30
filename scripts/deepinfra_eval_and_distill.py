@@ -256,7 +256,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--mode", choices=("smoke", "batch"), default="smoke")
     ap.add_argument("--input-jsonl", type=str, default="")
     ap.add_argument("--output-jsonl", type=str, required=True)
-    ap.add_argument("--model", type=str, default="Qwen/Qwen3.8-Flash-Next")
+    ap.add_argument("--model", type=str, default="Qwen/Qwen3.8-Flash")
     ap.add_argument("--base-url", type=str, default="https://api.deepinfra.com/v1/openai")
     ap.add_argument("--key-file", type=str, default="~/.config/deepinfra.key")
     ap.add_argument("--concurrency", type=int, default=16)

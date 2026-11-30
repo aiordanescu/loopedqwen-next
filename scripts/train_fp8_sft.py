@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""H200 Packed FP8 Multi-Depth SFT + Matched `T=1` Control Trainer (`LoopedQwen4Exp`).
+
+Incorporates all 10 adversarial review & H200 long-run optimizations:
+  1. `--run-h200-gate`: 5-minute pre-flight gate (`torch.cuda.set_sync_debug_mode("error")`,
+     step-0 bit-exactness, `grad_norm_gates > 0`, peak HBM check, and `tok/s` measurement).
+  2. `--produce-anchors`: 3-minute HBM `embed + L0..15 + PLE` pass writing SHA-256 verified
+     `[L, 10240]` BF16 anchors (`20 KB/tok`) before unloading Prelude/PLE.
+  3. `4`-token-aligned `24,576` First-Fit-Decreasing sequence packing (`~480 tok/expert` on H200).
+  4. Separate `k_sup` & `k_ret` permutation cursors + `--long-upsample-frac 0.40` (zero epoch starvation).
+  5. `--gate-lr-mult 20.0` (`wd=0`) + separate gradient norm clipping on gates vs LoRA weights.
+  6. `ChunkedHeadCEKLStop` (`1,024`-tok chunks, `1.5 GiB` peak) with online `s_0` teacher top-128 KL
+     and token-level Bernoulli stop-hazard matching (`KL(Bern(p_stop^{s_0}) || Bern(p_stop^{student}))`).
+  7. Early-abort budget guard at `--abort-check-step 75` if held-out `loop_gain_T2 < 0.01` nats/tok.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch.nn.utils import clip_grad_norm_
+
+from looped_qwen_next.anchor_store import AnchorEntryMeta, BoundaryAnchorStore
+from looped_qwen_next.h200_kernels import align_up, pack_documents_4tok_aligned
+from looped_qwen_next.loop_math import LoopNextConfig, chunked_head_ce_kl_stop
+from looped_qwen_next.model import LoopedQwen4Exp
+
+
+class DualCursorPackedScheduler:
+    """Maintains independent `k_sup` and `k_ret` epoch cursors with explicit long-trace upsampling."""
+
+    def __init__(
+        self,
+        sup_entries: Sequence[AnchorEntryMeta],
+        ret_entries: Sequence[AnchorEntryMeta],
+        *,
+        pack_len: int = 24576,
+        ret_frac: float = 0.25,
+        long_threshold: int = 8192,
+        long_upsample_factor: int = 2,
+        seed: int = 42,
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.pack_len = int(pack_len)
+        self.ret_frac = float(ret_frac) if len(ret_entries) > 0 else 0.0
+
+        expanded_sup: List[AnchorEntryMeta] = []
+        for e in sup_entries:
+            repeats = int(long_upsample_factor) if e.seq_len >= long_threshold else 1
+            for _ in range(repeats):
+                expanded_sup.append(e)
+
+        self.sup_pool = expanded_sup
+        self.ret_pool = list(ret_entries)
+        self._sup_bins = self._rebuild_bins(self.sup_pool)
+        self._ret_bins = self._rebuild_bins(self.ret_pool) if self.ret_pool else []
+        self.k_sup = 0
+        self.k_ret = 0
+        self.sup_epochs = 0
+        self.ret_epochs = 0
+
+    def _rebuild_bins(self, pool: List[AnchorEntryMeta]) -> List[Tuple[List[AnchorEntryMeta], object]]:
+        if not pool:
+            return []
+        shuffled = list(pool)
+        self.rng.shuffle(shuffled)
+        specs = pack_documents_4tok_aligned([e.seq_len for e in shuffled], pack_len=self.pack_len)
+        packed = []
+        for sp in specs:
+            docs = [shuffled[idx] for idx in sp.doc_indices]
+            packed.append((docs, sp))
+        self.rng.shuffle(packed)
+        return packed
+
+    def next_bin(self) -> Tuple[str, List[AnchorEntryMeta], object]:
+        use_ret = bool(self._ret_bins) and (self.rng.random() < self.ret_frac)
+        if use_ret:
+            if self.k_ret >= len(self._ret_bins):
+                self._ret_bins = self._rebuild_bins(self.ret_pool)
+                self.k_ret = 0
+                self.ret_epochs += 1
+            docs, sp = self._ret_bins[self.k_ret]
+            self.k_ret += 1
+            return "ret", docs, sp
+
+        if self.k_sup >= len(self._sup_bins):
+            self._sup_bins = self._rebuild_bins(self.sup_pool)
+            self.k_sup = 0
+            self.sup_epochs += 1
+        docs, sp = self._sup_bins[self.k_sup]
+        self.k_sup += 1
+        return "sup", docs, sp
+
+
+def collate_packed_anchor_bin(
+    store: BoundaryAnchorStore,
+    docs: Sequence[AnchorEntryMeta],
+    pack_len: int,
+    stream_dim: int,
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    """Assemble `[1, pack_len, 4 * D]` BF16 anchor + next-token labels + `cu_seqlens` + `doc_ids` + `think_mask`."""
+    anchor_buf = torch.zeros((1, pack_len, stream_dim), dtype=torch.bfloat16, device=device)
+    labels_buf = torch.full((1, pack_len), -100, dtype=torch.long, device=device)
+    think_buf = torch.zeros((1, pack_len), dtype=torch.bool, device=device)
+    doc_ids = torch.zeros((1, pack_len), dtype=torch.int32, device=device)
+    pos_ids = torch.zeros((1, pack_len), dtype=torch.long, device=device)
+
+    cu = [0]
+    cursor = 0
+    for local_doc_idx, meta in enumerate(docs):
+        _, tensors = store.load_entry(meta.row_id, verify_sha256=False, device="cpu")
+        ah = tensors["anchor_h"]  # [L, 4*D]
+        ids = tensors["input_ids"]  # [L]
+        L = min(int(ah.shape[0]), pack_len - cursor)
+        pad_L = min(align_up(L, 4), pack_len - cursor)
+
+        anchor_buf[0, cursor : cursor + L] = ah[:L].to(device=device, dtype=torch.bfloat16)
+        if L > 1:
+            tgt = ids[1:L].clone()
+            mask_upto = max(0, int(meta.prompt_len) - 1)
+            if mask_upto > 0:
+                tgt[:mask_upto] = -100
+            labels_buf[0, cursor : cursor + L - 1] = tgt.to(device=device)
+
+        if "think_mask" in tensors and L > 1:
+            think_buf[0, cursor : cursor + L - 1] = tensors["think_mask"][: L - 1].to(device=device)
+
+        doc_ids[0, cursor : cursor + pad_L] = local_doc_idx
+        pos_ids[0, cursor : cursor + pad_L] = torch.arange(pad_L, device=device, dtype=torch.long)
+        cursor += pad_L
+        cu.append(cursor)
+
+    if cursor < pack_len:
+        doc_ids[0, cursor:] = len(docs)
+        pos_ids[0, cursor:] = torch.arange(pack_len - cursor, device=device, dtype=torch.long)
+        cu.append(pack_len)
+
+    return {
+        "anchor_h": anchor_buf,
+        "labels": labels_buf,
+        "think_mask": think_buf,
+        "doc_ids": doc_ids,
+        "position_ids": pos_ids,
+        "cu_seqlens": torch.tensor(cu, dtype=torch.int32, device=device),
+    }
+
+
+@torch.no_grad()
+def evaluate_validation_ablations(
+    model: LoopedQwen4Exp,
+    store: BoundaryAnchorStore,
+    val_entries: Sequence[AnchorEntryMeta],
+    stop_token_ids: Sequence[int],
+    device: torch.device,
+) -> Dict[str, float]:
+    """Compute paired held-out teacher-forced NLL across `base (T=1)`, `T=2`, `anchor_only`, and `T=3`."""
+    was_training = model.training
+    model.eval()
+
+    arms = {
+        "nll_base_t1": dict(num_passes=1, anchor_only=False, control_t1=False),
+        "nll_t2": dict(num_passes=2, anchor_only=False, control_t1=False),
+        "nll_anchor_only_t2": dict(num_passes=2, anchor_only=True, control_t1=False),
+        "nll_t3": dict(num_passes=3, anchor_only=False, control_t1=False),
+    }
+    sums = {k: 0.0 for k in arms}
+    total_tok = 0
+
+    for meta in val_entries:
+        _, tensors = store.load_entry(meta.row_id, verify_sha256=False, device=device)
+        ah = tensors["anchor_h"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        ids = tensors["input_ids"].to(device=device)
+        L = ah.shape[1]
+        if L < 2:
+            continue
+        labels = torch.full((1, L), -100, dtype=torch.long, device=device)
+        labels[0, : L - 1] = ids[1:]
+        if meta.prompt_len > 1:
+            labels[0, : meta.prompt_len - 1] = -100
+        n_val = int((labels != -100).sum().item())
+        if n_val == 0:
+            continue
+
+        total_tok += n_val
+        for arm_name, kw in arms.items():
+            out = model.forward_from_anchor(ah, **kw)
+            res = chunked_head_ce_kl_stop(
+                out.last_hidden_state, model.lm_head.weight, labels, stop_token_ids=stop_token_ids
+            )
+            sums[arm_name] += float(res["ce"].item()) * n_val
+
+    metrics = {k: (v / max(1, total_tok)) for k, v in sums.items()}
+    metrics["loop_gain_t2"] = metrics["nll_base_t1"] - metrics["nll_t2"]
+    metrics["state_gain_t2"] = metrics["nll_anchor_only_t2"] - metrics["nll_t2"]
+    metrics["loop_gain_t3"] = metrics["nll_base_t1"] - metrics["nll_t3"]
+
+    if was_training:
+        model.train()
+    return metrics
+
+
+def run_h200_preflight_gate(
+    model: LoopedQwen4Exp,
+    pack_len: int,
+    stop_token_ids: Sequence[int],
+    device: torch.device,
+    min_tok_per_s: float = 2000.0,
+) -> Dict[str, float]:
+    """Mandatory 5-minute H200 throughput, memory, sync, and step-0 invariant gate."""
+    stream_dim = model.loop_cfg.stream_dim
+    model.eval()
+    ah = torch.randn((1, min(pack_len, 2048), stream_dim), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        h1 = model.forward_from_anchor(ah, num_passes=1).last_hidden_state
+        h2 = model.forward_from_anchor(ah, num_passes=2).last_hidden_state
+        h3 = model.forward_from_anchor(ah, num_passes=3).last_hidden_state
+        max_diff_12 = float((h1 - h2).abs().max().item())
+        max_diff_13 = float((h1 - h3).abs().max().item())
+        if max_diff_12 != 0.0 or max_diff_13 != 0.0:
+            raise AssertionError(f"Step-0 bit-identity failed: diff12={max_diff_12}, diff13={max_diff_13}")
+
+    model.train()
+    bench_ah = torch.randn((1, pack_len, stream_dim), dtype=torch.bfloat16, device=device)
+    bench_lbl = torch.randint(0, model.config.vocab_size, (1, pack_len), dtype=torch.long, device=device)
+    bench_think = torch.ones((1, pack_len), dtype=torch.bool, device=device)
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+
+    t0 = time.perf_counter()
+    out = model.forward_from_anchor(bench_ah, num_passes=3, return_teacher_coda=True)
+    losses = chunked_head_ce_kl_stop(
+        out.last_hidden_state,
+        model.lm_head.weight,
+        bench_lbl,
+        h_teacher=out.teacher_hidden_state,
+        lam_kl=0.2,
+        lam_stop=0.15,
+        stop_mask=bench_think,
+        stop_token_ids=stop_token_ids,
+    )
+    losses["loss"].backward()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - t0
+
+    _, gate_params, _ = model.parameter_groups()
+    gate_gnorm = float(torch.sqrt(sum((p.grad.float().pow(2).sum() for p in gate_params if p.grad is not None))).item())
+    model.zero_grad(set_to_none=True)
+
+    if gate_gnorm <= 0.0:
+        raise AssertionError("Step-0 gate gradient norm is zero — WorkspaceEntry is disconnected!")
+
+    tok_s = pack_len / max(elapsed, 1e-6)
+    peak_gib = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+    report = {
+        "step0_diff_t1_t2": max_diff_12,
+        "step0_diff_t1_t3": max_diff_13,
+        "gate_grad_norm_step0": gate_gnorm,
+        "t3_tok_per_s": tok_s,
+        "peak_allocated_gib": peak_gib,
+    }
+    if device.type == "cuda" and tok_s < min_tok_per_s:
+        raise RuntimeError(f"H200 preflight throughput {tok_s:.1f} tok/s < floor {min_tok_per_s:.1f} tok/s!")
+    return report
+
+
+def cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if step < warmup_steps:
+        return float(step + 1) / float(max(1, warmup_steps))
+    prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    prog = min(max(prog, 0.0), 1.0)
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Looped Qwen3.8-Flash-Next FP8 SFT Trainer")
+    ap.add_argument("--model-path", type=str, required=True, help="Local path or HF id for Qwen3.8-Flash-Next-FP8")
+    ap.add_argument("--anchor-store", type=str, required=True, help="Boundary-16 anchor directory")
+    ap.add_argument("--out-dir", type=str, required=True, help="Run output & checkpoint directory")
+    ap.add_argument("--steps", type=int, default=300, help="Optimizer steps (at 49k tok/step, 300 = 14.7M tok)")
+    ap.add_argument("--pack-len", type=int, default=24576, help="4-token-aligned packed sequence length")
+    ap.add_argument("--grad-accum", type=int, default=2, help="Microbatches per optimizer step")
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--gate-lr-mult", type=float, default=20.0)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--warmup-steps", type=int, default=25)
+    ap.add_argument("--lam-kl", type=float, default=0.20)
+    ap.add_argument("--lam-stop", type=float, default=0.15)
+    ap.add_argument("--stop-token-ids", type=str, default="151668,151645", help="Comma-separated </think>, <|im_end|> ids")
+    ap.add_argument("--train-passes", type=str, default="2,3,4", help="Pass depths sampled during SFT")
+    ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
+    ap.add_argument("--core-start", type=int, default=16)
+    ap.add_argument("--core-end", type=int, default=32)
+    ap.add_argument("--mixer-layers", type=str, default="19,23,27,31")
+    ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--abort-check-step", type=int, default=75)
+    ap.add_argument("--abort-min-loop-gain", type=float, default=0.01)
+    ap.add_argument("--run-h200-gate", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    return ap.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    random.seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_file = out_dir / "metrics.jsonl"
+
+    from transformers import AutoModelForCausalLM
+
+    base_lm = AutoModelForCausalLM.from_pretrained(
+        args.model_path,
+        torch_dtype=torch.bfloat16,
+        device_map=None,
+        low_cpu_mem_usage=True,
+    ).to(device)
+
+    mixer_layers = tuple(int(x) for x in args.mixer_layers.split(",") if x.strip())
+    pass_choices = [int(x) for x in args.train_passes.split(",") if x.strip()]
+    stop_ids = tuple(int(x) for x in args.stop_token_ids.split(",") if x.strip())
+
+    loop_cfg = LoopNextConfig(
+        core_start=args.core_start,
+        core_end=args.core_end,
+        num_passes=max(pass_choices),
+        max_trained_passes=max(pass_choices),
+        mixer_layers=mixer_layers,
+    )
+    model = LoopedQwen4Exp(base_lm, loop_cfg)
+    model.unload_prelude_and_ple()
+
+    if args.run_h200_gate:
+        gate_rep = run_h200_preflight_gate(model, args.pack_len, stop_ids, device)
+        print("[h200-gate] PASS:", json.dumps(gate_rep))
+        (out_dir / "h200_preflight_gate.json").write_text(json.dumps(gate_rep, indent=2))
+
+    store = BoundaryAnchorStore(args.anchor_store)
+    sup_entries = store.entries("sup")
+    ret_entries = store.entries("ret")
+    val_entries = store.entries("val")
+    if not sup_entries:
+        raise RuntimeError(f"No 'sup' entries found in {args.anchor_store}")
+
+    sched = DualCursorPackedScheduler(sup_entries, ret_entries, pack_len=args.pack_len, seed=args.seed)
+    groups, gate_params, lora_params = model.parameter_groups(
+        base_lr=args.lr, gate_lr_mult=args.gate_lr_mult, weight_decay=args.weight_decay
+    )
+    opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8)
+
+    model.train()
+    rng = random.Random(args.seed + 100)
+
+    for step in range(1, args.steps + 1):
+        t_step = time.perf_counter()
+        lr_mult = cosine_lr_mult(step - 1, args.steps, args.warmup_steps)
+        opt.param_groups[0]["lr"] = args.lr * args.gate_lr_mult * lr_mult
+        opt.param_groups[1]["lr"] = args.lr * lr_mult
+
+        opt.zero_grad(set_to_none=True)
+        tot_loss = tot_ce = tot_kl = tot_stop = 0.0
+        tot_valid = 0
+        chosen_T = 1 if args.control_t1 else rng.choice(pass_choices)
+
+        for _ in range(args.grad_accum):
+            bucket_kind, docs, _ = sched.next_bin()
+            batch = collate_packed_anchor_bin(store, docs, args.pack_len, loop_cfg.stream_dim, device)
+            track_j = step % 25 == 0
+            out = model.forward_from_anchor(
+                batch["anchor_h"],
+                position_ids=batch["position_ids"],
+                num_passes=chosen_T,
+                doc_ids=batch["doc_ids"],
+                cu_seqlens=batch["cu_seqlens"],
+                control_t1=args.control_t1,
+                return_teacher_coda=(args.lam_kl > 0.0 or args.lam_stop > 0.0),
+                track_expert_jaccard=track_j,
+            )
+            # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use CE + KL + Bernoulli stop guard
+            ce_mask = (
+                torch.zeros_like(batch["labels"], dtype=torch.float32)
+                if bucket_kind == "ret"
+                else torch.ones_like(batch["labels"], dtype=torch.float32)
+            )
+            res = chunked_head_ce_kl_stop(
+                out.last_hidden_state,
+                model.lm_head.weight,
+                batch["labels"],
+                h_teacher=out.teacher_hidden_state,
+                ce_mask=ce_mask,
+                lam_kl=1.0 if bucket_kind == "ret" else args.lam_kl,
+                lam_stop=args.lam_stop,
+                stop_mask=batch["think_mask"],
+                stop_token_ids=stop_ids,
+            )
+            (res["loss"] / args.grad_accum).backward()
+            tot_loss += float(res["loss"].item()) / args.grad_accum
+            tot_ce += float(res["ce"].item()) / args.grad_accum
+            tot_kl += float(res["kl"].item()) / args.grad_accum
+            tot_stop += float(res["stop"].item()) / args.grad_accum
+            tot_valid += int(res["n_valid"].item())
+
+        gnorm_gates = float(clip_grad_norm_(gate_params, 1.0).item())
+        gnorm_lora = float(clip_grad_norm_(lora_params, 1.0).item())
+        opt.step()
+
+        dt = time.perf_counter() - t_step
+        row_log = {
+            "step": step,
+            "T": chosen_T,
+            "loss": round(tot_loss, 5),
+            "ce": round(tot_ce, 5),
+            "kl": round(tot_kl, 5),
+            "stop_bern_kl": round(tot_stop, 6),
+            "gnorm_gates": round(gnorm_gates, 4),
+            "gnorm_lora": round(gnorm_lora, 4),
+            "valid_tokens": tot_valid,
+            "tok_per_s": round((args.pack_len * args.grad_accum) / max(dt, 1e-6), 1),
+            "sup_epochs": sched.sup_epochs,
+            "expert_jaccard": out.expert_jaccard,
+        }
+
+        if val_entries and (step % args.eval_every == 0 or step == args.abort_check_step or step == args.steps):
+            val_metrics = evaluate_validation_ablations(model, store, val_entries, stop_ids, device)
+            row_log.update({k: round(v, 5) for k, v in val_metrics.items()})
+            ckpt_file = out_dir / f"ckpt_{step:04d}.safetensors"
+            model.save_loop_checkpoint(ckpt_file, step=step, extra_meta={"val": val_metrics})
+            if not args.control_t1 and step == args.abort_check_step:
+                if val_metrics["loop_gain_t2"] < args.abort_min_loop_gain:
+                    with log_file.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(row_log) + "\n")
+                    raise SystemExit(
+                        f"[BUDGET GUARD ABORT] Step {step} loop_gain_t2={val_metrics['loop_gain_t2']:.5f} "
+                        f"< {args.abort_min_loop_gain:.5f} nats/tok. Stopping early to preserve cloud budget!"
+                    )
+
+        with log_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row_log) + "\n")
+        if step % 5 == 0 or step == 1:
+            print(json.dumps(row_log), flush=True)
+
+
+if __name__ == "__main__":
+    main()

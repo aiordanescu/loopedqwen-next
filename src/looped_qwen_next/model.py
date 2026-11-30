@@ -1,0 +1,859 @@
+"""Differentiable `LoopedQwen4Exp` wrapper around Hugging Face `Qwen4ExpForCausalLM`.
+
+Supports:
+  * Bit-exact stock `T=1` forward (`num_passes=1`) and step-0 `T=1 == T=2 == T=3` identity
+  * Boundary-16 `[B, S, 4 * hidden_size]` BF16 anchor production & Prelude+PLE unloading (`87.9 GiB` H200 suffix mode)
+  * Packed multi-document isolation (`cu_seqlens` for GDN `conv1d` + SSM scan, `doc_ids` for `4`-token-aligned QSA)
+  * Free online `s_0` (`T=1`) teacher hidden states through frozen Coda (`return_teacher_coda=True`)
+  * Matched `T=1` `--control` mode (`control_t1=True`: activates `core_lora(p=0, r=0)` + `coda_lora` in single pass)
+  * `anchor_only` & `zero_gates` diagnostic ablations + top-K MoE expert Jaccard tracking across passes
+  * Pre-mixer `[B, S, 10240]` stream capture for `Qwen4Mtp` speculative drafter calibration
+"""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import safetensors.torch as st_torch
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+from .h200_kernels import FP8RoutedExperts, patched_qwen4_attention_forward
+from .loop_math import (
+    FourStreamWorkspaceEntry,
+    GroupedCrossPassMixer,
+    HorizonLoRALinear,
+    LoopNextConfig,
+    apply_loop_cd_hidden,
+)
+
+try:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk_gated_delta_rule
+
+    HAS_FLA = True
+except Exception:
+    fla_chunk_gated_delta_rule = None
+    HAS_FLA = False
+
+
+GDN_LORA_SITES = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+QSA_LORA_SITES = ("q_proj", "k_proj", "v_proj", "o_proj")
+SHARED_MLP_LORA_SITES = ("gate_proj", "up_proj", "down_proj")
+
+
+@dataclass
+class LoopedForwardOutput:
+    last_hidden_state: torch.Tensor  # [B, S, hidden_size] post-hyper_connection_mixer
+    teacher_hidden_state: Optional[torch.Tensor] = None  # [B, S, hidden_size] stock T=1 from s_0
+    pre_mixer_stream: Optional[torch.Tensor] = None  # [B, S, 4 * hidden_size] for Qwen4Mtp
+    pass_hidden_states: Optional[List[torch.Tensor]] = None  # Intermediate coda readouts if deep_supervision
+    expert_jaccard: Optional[float] = None
+
+
+class LoRARouterWrapper(nn.Module):
+    """Optional zero-init low-rank adapter around `Qwen4ExpTextTopKRouter` (`mlp.gate`)."""
+
+    def __init__(
+        self,
+        base_router: nn.Module,
+        rank: int,
+        alpha: float,
+        max_extra_passes: int,
+        per_pass_conditioning: bool,
+        fp32_eval: bool,
+    ) -> None:
+        super().__init__()
+        self.base_router = base_router
+        lin = nn.Linear(base_router.hidden_dim, base_router.num_experts, bias=False, device=base_router.weight.device, dtype=base_router.weight.dtype)
+        lin.weight = base_router.weight
+        self.lora_proj = HorizonLoRALinear(
+            lin,
+            rank=rank,
+            alpha=alpha,
+            max_extra_passes=max_extra_passes,
+            per_pass_conditioning=per_pass_conditioning,
+            fp32_eval=fp32_eval,
+        )
+
+    def forward(self, hidden_states: torch.Tensor):
+        hidden_states = hidden_states.reshape(-1, self.base_router.hidden_dim)
+        router_logits = self.lora_proj(hidden_states)
+        router_probs = F.softmax(router_logits, dtype=torch.float32, dim=-1)
+        router_top_value, router_indices = torch.topk(router_probs, self.base_router.top_k, dim=-1)
+        if self.base_router.norm_topk_prob:
+            router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True)
+        router_scores = router_top_value.to(router_logits.dtype)
+        return router_logits, router_scores, router_indices
+
+
+def _gdn_forward_varlen_safe(
+    gdn: nn.Module,
+    hidden_states: torch.Tensor,  # [B, S, D]
+    *,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    conv_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """GDN forward supporting exact document boundary resets (`cu_seqlens`) for packed sequences."""
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        apply_mask_to_padding_states,
+        causal_conv1d_fn,
+        torch_chunk_gated_delta_rule,
+    )
+
+    if conv_mask is not None:
+        hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
+
+    bsz, seq_len, _ = hidden_states.shape
+    has_multi_segments = cu_seqlens is not None and cu_seqlens.numel() > 2 and bsz == 1
+
+    mixed_qkv = gdn.in_proj_qkv(hidden_states)  # [B, S, conv_dim]
+    z = gdn.in_proj_z(hidden_states).reshape(bsz, seq_len, -1, gdn.head_v_dim)
+    b = gdn.in_proj_b(hidden_states)
+    a = gdn.in_proj_a(hidden_states)
+
+    w_conv = gdn.conv1d.weight.squeeze(1)
+    if not has_multi_segments:
+        conv_out = causal_conv1d_fn(
+            mixed_qkv.transpose(1, 2),
+            w_conv,
+            gdn.conv1d.bias,
+            activation=gdn.activation,
+        ).transpose(1, 2)
+    else:
+        # Exact per-segment causal conv1d so packed documents never leak across the 4-tap conv kernel
+        bounds = cu_seqlens.tolist()
+        parts = []
+        for s0, s1 in zip(bounds[:-1], bounds[1:]):
+            if s1 <= s0:
+                continue
+            seg = mixed_qkv[:, s0:s1, :].transpose(1, 2)
+            seg_out = causal_conv1d_fn(seg, w_conv, gdn.conv1d.bias, activation=gdn.activation).transpose(1, 2)
+            parts.append(seg_out)
+        conv_out = torch.cat(parts, dim=1)
+
+    query, key, value = torch.split(conv_out, [gdn.key_dim, gdn.key_dim, gdn.value_dim], dim=-1)
+    query = query.reshape(bsz, seq_len, -1, gdn.head_k_dim)
+    key = key.reshape(bsz, seq_len, -1, gdn.head_k_dim)
+    value = value.reshape(bsz, seq_len, -1, gdn.head_v_dim)
+
+    beta = b.sigmoid()
+    g = -gdn.A_log.float().exp() * F.softplus(a.float() + gdn.dt_bias.float())
+
+    if HAS_FLA and query.is_cuda:
+        core_attn_out, _ = fla_chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens if has_multi_segments else None,
+        )
+    elif not has_multi_segments:
+        core_attn_out, _ = torch_chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+        )
+    else:
+        bounds = cu_seqlens.tolist()
+        out_parts = []
+        for s0, s1 in zip(bounds[:-1], bounds[1:]):
+            if s1 <= s0:
+                continue
+            seg_out, _ = torch_chunk_gated_delta_rule(
+                query[:, s0:s1],
+                key[:, s0:s1],
+                value[:, s0:s1],
+                g=g[:, s0:s1],
+                beta=beta[:, s0:s1],
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+            )
+            out_parts.append(seg_out)
+        core_attn_out = torch.cat(out_parts, dim=1)
+
+    core_attn_out = gdn.norm(core_attn_out.reshape(-1, gdn.head_v_dim), z.reshape(-1, gdn.head_v_dim))
+    core_attn_out = core_attn_out.reshape(bsz, seq_len, -1)
+    return gdn.out_proj(core_attn_out)
+
+
+class LoopedQwen4Exp(nn.Module):
+    """Recurrent-depth wrapper around `Qwen4ExpForCausalLM` (`Qwen/Qwen3.8-Flash-Next-FP8`)."""
+
+    def __init__(self, base_causal_lm: nn.Module, loop_cfg: LoopNextConfig) -> None:
+        super().__init__()
+        self.base_causal_lm = base_causal_lm
+        self.text_model = (
+            base_causal_lm.model.language_model
+            if hasattr(base_causal_lm.model, "language_model")
+            else base_causal_lm.model
+        )
+        self.lm_head = base_causal_lm.lm_head
+        self.config = self.text_model.config
+        self.loop_cfg = loop_cfg
+
+        n_layers = int(self.config.num_hidden_layers)
+        if loop_cfg.core_end > n_layers:
+            raise ValueError(f"core_end={loop_cfg.core_end} exceeds num_hidden_layers={n_layers}")
+        if int(self.config.hc_count) != int(loop_cfg.hc_count) or int(self.config.hidden_size) != int(loop_cfg.hidden_size):
+            raise ValueError(
+                f"LoopNextConfig (hc={loop_cfg.hc_count}, D={loop_cfg.hidden_size}) != model "
+                f"(hc={self.config.hc_count}, D={self.config.hidden_size})"
+            )
+
+        # 1. Freeze 100% of base model parameters so stock T=1 is untouchable
+        for p in self.base_causal_lm.parameters():
+            p.requires_grad_(False)
+
+        # 2. Replace slow Python-loop `Qwen4ExpTextExperts` with sync-free differentiable `FP8RoutedExperts`
+        for lid in range(n_layers):
+            layer = self.text_model.layers[lid]
+            if layer is not None and not isinstance(layer.mlp.experts, FP8RoutedExperts):
+                layer.mlp.experts = FP8RoutedExperts.from_hf_experts(layer.mlp.experts)
+
+        dev = self.lm_head.weight.device
+
+        # 3. Build 4-stream WorkspaceEntry + macro-block CrossPassMixers
+        self.workspace_entry = FourStreamWorkspaceEntry(
+            hc_count=loop_cfg.hc_count,
+            hidden_size=loop_cfg.hidden_size,
+            rank=loop_cfg.entry_rank,
+            max_extra_passes=loop_cfg.max_extra_passes,
+            per_pass_conditioning=loop_cfg.per_pass_conditioning,
+        ).to(dev)
+
+        self.cross_pass_mixers = nn.ModuleDict(
+            {
+                str(lid): GroupedCrossPassMixer(
+                    hc_count=loop_cfg.hc_count,
+                    hidden_size=loop_cfg.hidden_size,
+                    rank=loop_cfg.mixer_rank,
+                    max_extra_passes=loop_cfg.max_extra_passes,
+                    per_pass_conditioning=loop_cfg.per_pass_conditioning,
+                ).to(dev)
+                for lid in loop_cfg.mixer_layers
+            }
+        )
+
+        # 4. Attach Stem LoRA adapters strictly to Core (`core_start..core_end`) and Coda (`core_end..coda_end`)
+        self._core_loras: List[HorizonLoRALinear] = []
+        self._coda_loras: List[HorizonLoRALinear] = []
+
+        for lid in range(loop_cfg.core_start, loop_cfg.core_end):
+            self._core_loras.extend(
+                self._wrap_layer_linears(
+                    self.text_model.layers[lid],
+                    rank=loop_cfg.lora_rank,
+                    alpha=loop_cfg.lora_alpha,
+                    max_extra_passes=loop_cfg.max_extra_passes,
+                    gate_rank=loop_cfg.gate_lora_rank,
+                )
+            )
+
+        coda_end = min(n_layers, loop_cfg.core_end + loop_cfg.coda_lora_layers)
+        if loop_cfg.coda_lora_rank > 0:
+            for lid in range(loop_cfg.core_end, coda_end):
+                self._coda_loras.extend(
+                    self._wrap_layer_linears(
+                        self.text_model.layers[lid],
+                        rank=loop_cfg.coda_lora_rank,
+                        alpha=loop_cfg.lora_alpha,
+                        max_extra_passes=0,
+                        gate_rank=loop_cfg.gate_lora_rank,
+                    )
+                )
+
+        self.prelude_unloaded = False
+
+    def _wrap_layer_linears(
+        self,
+        layer: nn.Module,
+        *,
+        rank: int,
+        alpha: float,
+        max_extra_passes: int,
+        gate_rank: int,
+    ) -> List[HorizonLoRALinear]:
+        wrapped: List[HorizonLoRALinear] = []
+        per_pass = self.loop_cfg.per_pass_conditioning and max_extra_passes > 0
+
+        def _make(lin: nn.Linear, r: int = rank) -> HorizonLoRALinear:
+            w = HorizonLoRALinear(
+                lin,
+                rank=r,
+                alpha=alpha,
+                max_extra_passes=max_extra_passes,
+                per_pass_conditioning=per_pass,
+                fp32_eval=self.loop_cfg.fp32_lora_eval,
+            )
+            wrapped.append(w)
+            return w
+
+        if layer.layer_type == "linear_attention":
+            la = layer.linear_attn
+            for site in GDN_LORA_SITES:
+                setattr(la, site, _make(getattr(la, site)))
+        else:
+            sa = layer.self_attn
+            for site in QSA_LORA_SITES:
+                setattr(sa, site, _make(getattr(sa, site)))
+            # Note: `sa.indexer.index_qk_proj` feeds hard `topk().indices` with no continuous score
+            # multiplier in `qwen4_exp`, so standard CE/KL/RLVR gives it `grad=None`; keep it frozen.
+
+        sh = layer.mlp.shared_expert
+        for site in SHARED_MLP_LORA_SITES:
+            setattr(sh, site, _make(getattr(sh, site)))
+
+        if gate_rank > 0:
+            router_wrap = LoRARouterWrapper(
+                layer.mlp.gate,
+                rank=gate_rank,
+                alpha=alpha,
+                max_extra_passes=max_extra_passes,
+                per_pass_conditioning=per_pass,
+                fp32_eval=self.loop_cfg.fp32_lora_eval,
+            )
+            layer.mlp.gate = router_wrap
+            wrapped.append(router_wrap.lora_proj)
+
+        return wrapped
+
+    def _set_core_lora_state(self, active: bool, p_eff: Optional[int] = None, r_eff: Optional[int] = None) -> None:
+        for mod in self._core_loras:
+            mod.set_context(active, p_eff, r_eff)
+
+    def _set_coda_lora_state(self, active: bool) -> None:
+        for mod in self._coda_loras:
+            mod.set_context(active, None, None)
+
+    def unload_prelude_and_ple(self) -> None:
+        """Free `embed_tokens` + `layers[0..core_start-1]` (including the `51.2B` PLE table) on `1x H200`."""
+        if self.prelude_unloaded:
+            return
+        self.text_model.embed_tokens = None
+        for lid in range(self.loop_cfg.core_start):
+            self.text_model.layers[lid] = None
+        self.prelude_unloaded = True
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _compute_position_embeddings(
+        self, hidden_like: torch.Tensor, position_ids: Optional[torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len = hidden_like.shape[:2]
+        if position_ids is None:
+            pos = torch.arange(seq_len, device=hidden_like.device, dtype=torch.long)
+            pos3 = pos.view(1, 1, seq_len).expand(3, bsz, seq_len)
+        elif position_ids.ndim == 2:
+            pos3 = position_ids.unsqueeze(0).expand(3, bsz, seq_len)
+        elif position_ids.shape[0] == 4:
+            pos3 = position_ids[1:]
+        else:
+            pos3 = position_ids
+        return self.text_model.rotary_emb(hidden_like, pos3)
+
+    def _run_single_layer(
+        self,
+        layer: nn.Module,
+        stream_h: torch.Tensor,  # [B, S, 4 * D]
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        *,
+        doc_ids: Optional[torch.Tensor] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        conv_mask: Optional[torch.Tensor] = None,
+        ple_input_ids: Optional[torch.Tensor] = None,
+        record_topk_into: Optional[List[torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        if layer.ple is not None:
+            stream_h = stream_h + layer.ple(stream_h, ple_input_ids, cache=None, conv_mask=conv_mask)
+
+        mixed_attn, hyper_in, inj_attn = layer.attn_hyper_connection(stream_h)
+        if layer.layer_type == "linear_attention":
+            attn_out = _gdn_forward_varlen_safe(
+                layer.linear_attn, mixed_attn, cu_seqlens=cu_seqlens, conv_mask=conv_mask
+            )
+        else:
+            attn_out, _ = patched_qwen4_attention_forward(
+                layer.self_attn, mixed_attn, position_embeddings, doc_ids=doc_ids
+            )
+        stream_h = hyper_in + (attn_out.unsqueeze(-2) * inj_attn.unsqueeze(-1)).flatten(-2)
+
+        mixed_mlp, hyper_in2, inj_mlp = layer.mlp_hyper_connection(stream_h)
+        if record_topk_into is None:
+            mlp_out = layer.mlp(mixed_mlp)
+        else:
+            bsz, seq_len, hdim = mixed_mlp.shape
+            flat_x = mixed_mlp.view(-1, hdim)
+            sh_out = layer.mlp.shared_expert(flat_x)
+            _, rw, sel_exp = layer.mlp.gate(flat_x)
+            record_topk_into.append(sel_exp.detach())
+            exp_out = layer.mlp.experts(flat_x, sel_exp, rw)
+            sh_out = torch.sigmoid(layer.mlp.shared_expert_gate(flat_x)) * sh_out
+            mlp_out = (exp_out + sh_out).reshape(bsz, seq_len, hdim)
+
+        stream_h = hyper_in2 + (mlp_out.unsqueeze(-2) * inj_mlp.unsqueeze(-1)).flatten(-2)
+        return stream_h
+
+    @torch.no_grad()
+    def produce_boundary_anchor(
+        self,
+        input_ids: torch.Tensor,  # [B, S]
+        position_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run frozen Prelude `0..core_start-1` (`embed + PLE + 4 macro-blocks`) and return `[B, S, 4 * D]` anchor."""
+        if self.prelude_unloaded:
+            raise RuntimeError("Prelude layers were unloaded; cannot compute live anchor from input_ids.")
+        embeds = self.text_model.embed_tokens(input_ids)
+        pos_emb = self._compute_position_embeddings(embeds, position_ids)
+        conv_mask = attention_mask.bool() if attention_mask is not None else None
+        ple_ids = input_ids
+        if conv_mask is not None and self.config.ple_layer_ids:
+            eos = self.config.eos_token_id[0] if isinstance(self.config.eos_token_id, list) else self.config.eos_token_id
+            ple_ids = torch.where(conv_mask, input_ids, eos)
+
+        stream_h = embeds.repeat(1, 1, self.config.hc_count)
+        for lid in range(self.loop_cfg.core_start):
+            stream_h = self._run_single_layer(
+                self.text_model.layers[lid],
+                stream_h,
+                pos_emb,
+                conv_mask=conv_mask,
+                ple_input_ids=ple_ids,
+            )
+        return stream_h.detach()
+
+    def _run_layer_maybe_ckpt(
+        self,
+        lid: int,
+        stream_h: torch.Tensor,
+        pos_emb: Tuple[torch.Tensor, torch.Tensor],
+        *,
+        p_eff: Optional[int],
+        r_eff: Optional[int],
+        is_core_extra: bool,
+        use_ckpt: bool,
+        doc_ids: Optional[torch.Tensor],
+        cu_seqlens: Optional[torch.Tensor],
+        conv_mask: Optional[torch.Tensor],
+        record_topk_into: Optional[List[torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        layer = self.text_model.layers[lid]
+        if not use_ckpt or record_topk_into is not None:
+            if is_core_extra:
+                self._set_core_lora_state(True, p_eff, r_eff)
+            return self._run_single_layer(
+                layer,
+                stream_h,
+                pos_emb,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                conv_mask=conv_mask,
+                record_topk_into=record_topk_into,
+            )
+
+        # Under gradient checkpointing, re-bind `(p_eff, r_eff)` inside the checkpointed closure
+        # so backward recomputation sees the exact pass context of pass `p`!
+        def _ckpt_fn(h_in: torch.Tensor) -> torch.Tensor:
+            if is_core_extra:
+                self._set_core_lora_state(True, p_eff, r_eff)
+            else:
+                self._set_coda_lora_state(True)
+            return self._run_single_layer(
+                layer, h_in, pos_emb, doc_ids=doc_ids, cu_seqlens=cu_seqlens, conv_mask=conv_mask
+            )
+
+        return grad_checkpoint(_ckpt_fn, stream_h, use_reentrant=False)
+
+    def forward_from_anchor(
+        self,
+        anchor_h: torch.Tensor,  # [B, S, 4 * D]
+        position_ids: Optional[torch.Tensor] = None,
+        *,
+        num_passes: Optional[int] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        conv_mask: Optional[torch.Tensor] = None,
+        zero_gates: bool = False,
+        anchor_only: bool = False,
+        control_t1: bool = False,
+        return_teacher_coda: bool = False,
+        return_pre_mixer: bool = False,
+        apply_loop_cd: bool = False,
+        loop_cd_omega: Optional[float] = None,
+        track_expert_jaccard: bool = False,
+    ) -> LoopedForwardOutput:
+        """Run Core `T` passes + Coda starting from Boundary-16 `anchor_h [B, S, 4 * D]`."""
+        T = 1 if control_t1 else int(num_passes if num_passes is not None else self.loop_cfg.num_passes)
+        if T < 1:
+            raise ValueError(f"num_passes must be >= 1, got {T}")
+
+        # Build dummy `[B, S, 1]` carrier in `anchor_h`'s dtype/device to compute RoPE tables once
+        pos_emb = self._compute_position_embeddings(anchor_h[..., :1], position_ids)
+        use_ckpt = bool(self.training and self.loop_cfg.grad_checkpoint)
+        mixer_set = set(self.loop_cfg.mixer_layers)
+        n_layers = int(self.config.num_hidden_layers)
+
+        # --- Matched T=1 Control Arm (`control_t1=True`): 1 pass with active Core + Coda LoRA ---
+        if control_t1:
+            teacher_h = None
+            if return_teacher_coda:
+                with torch.no_grad():
+                    self._set_core_lora_state(False)
+                    self._set_coda_lora_state(False)
+                    h_t = anchor_h.detach()
+                    for lid in range(self.loop_cfg.core_start, n_layers):
+                        h_t = self._run_single_layer(
+                            self.text_model.layers[lid], h_t, pos_emb, doc_ids=doc_ids, cu_seqlens=cu_seqlens, conv_mask=conv_mask
+                        )
+                    teacher_h = self.text_model.hyper_connection_mixer(h_t).detach()
+
+            self._set_core_lora_state(True, 0, 0)
+            self._set_coda_lora_state(True)
+            h_c = anchor_h
+            for lid in range(self.loop_cfg.core_start, self.loop_cfg.core_end):
+                h_c = self._run_layer_maybe_ckpt(
+                    lid, h_c, pos_emb, p_eff=0, r_eff=0, is_core_extra=True, use_ckpt=use_ckpt,
+                    doc_ids=doc_ids, cu_seqlens=cu_seqlens, conv_mask=conv_mask,
+                )
+            for lid in range(self.loop_cfg.core_end, n_layers):
+                h_c = self._run_layer_maybe_ckpt(
+                    lid, h_c, pos_emb, p_eff=None, r_eff=None, is_core_extra=False, use_ckpt=use_ckpt,
+                    doc_ids=doc_ids, cu_seqlens=cu_seqlens, conv_mask=conv_mask,
+                )
+            self._set_core_lora_state(False)
+            self._set_coda_lora_state(False)
+            pre_mix = h_c if return_pre_mixer else None
+            last_h = self.text_model.hyper_connection_mixer(h_c)
+            return LoopedForwardOutput(
+                last_hidden_state=last_h,
+                teacher_hidden_state=teacher_h,
+                pre_mixer_stream=pre_mix,
+            )
+
+        # --- Pass 0 (Frozen Stem: `core_lora` OFF, detached from autograd!) ---
+        p0_topk: Optional[List[torch.Tensor]] = [] if (track_expert_jaccard and T > 1) else None
+        prev_mixer_taps: Dict[int, torch.Tensor] = {}
+
+        with torch.no_grad():
+            self._set_core_lora_state(False)
+            self._set_coda_lora_state(False)
+            h = anchor_h.detach()
+            for lid in range(self.loop_cfg.core_start, self.loop_cfg.core_end):
+                if lid in mixer_set and T > 1:
+                    prev_mixer_taps[lid] = h.detach()
+                h = self._run_single_layer(
+                    self.text_model.layers[lid],
+                    h,
+                    pos_emb,
+                    doc_ids=doc_ids,
+                    cu_seqlens=cu_seqlens,
+                    conv_mask=conv_mask,
+                    record_topk_into=p0_topk,
+                )
+            s_0 = h.detach()
+
+            if T == 1:
+                for lid in range(self.loop_cfg.core_end, n_layers):
+                    h = self._run_single_layer(
+                        self.text_model.layers[lid],
+                        h,
+                        pos_emb,
+                        doc_ids=doc_ids,
+                        cu_seqlens=cu_seqlens,
+                        conv_mask=conv_mask,
+                    )
+                pre_mix = h if return_pre_mixer else None
+                last_h = self.text_model.hyper_connection_mixer(h)
+                return LoopedForwardOutput(
+                    last_hidden_state=last_h,
+                    teacher_hidden_state=last_h if return_teacher_coda else None,
+                    pre_mixer_stream=pre_mix,
+                )
+
+            # Free Stock `T=1` Teacher from `s_0` through frozen Coda (`coda_lora` OFF)!
+            teacher_h = None
+            if return_teacher_coda:
+                ht = s_0
+                for lid in range(self.loop_cfg.core_end, n_layers):
+                    ht = self._run_single_layer(
+                        self.text_model.layers[lid],
+                        ht,
+                        pos_emb,
+                        doc_ids=doc_ids,
+                        cu_seqlens=cu_seqlens,
+                        conv_mask=conv_mask,
+                    )
+                teacher_h = self.text_model.hyper_connection_mixer(ht).detach()
+
+        # --- Extra Recurrent Passes `p = 1 .. T - 1` ---
+        s_prev = s_0
+        s_penultimate: Optional[torch.Tensor] = None
+        last_pass_topk: Optional[List[torch.Tensor]] = None
+
+        for p in range(1, T):
+            if p == T - 1:
+                s_penultimate = s_prev
+                if track_expert_jaccard:
+                    last_pass_topk = []
+
+            p_eff, r_eff = self.loop_cfg.pass_indices(p, T)
+            x_p = self.workspace_entry(
+                anchor_h.detach(),
+                s_prev,
+                p_eff,
+                r_eff,
+                zero_gates=zero_gates,
+                anchor_only=anchor_only,
+            )
+
+            next_mixer_taps: Dict[int, torch.Tensor] = {}
+            h_cur = x_p
+            for lid in range(self.loop_cfg.core_start, self.loop_cfg.core_end):
+                if lid in mixer_set:
+                    m_prev = prev_mixer_taps[lid]
+                    if p < T - 1:
+                        # Store pre-layer state of pass `p` for pass `p + 1`'s mixer
+                        next_mixer_taps[lid] = h_cur
+                    h_cur = self.cross_pass_mixers[str(lid)](
+                        h_cur,
+                        m_prev,
+                        p_eff,
+                        r_eff,
+                        zero_gates=zero_gates,
+                        anchor_only=anchor_only,
+                    )
+                h_cur = self._run_layer_maybe_ckpt(
+                    lid,
+                    h_cur,
+                    pos_emb,
+                    p_eff=p_eff,
+                    r_eff=r_eff,
+                    is_core_extra=True,
+                    use_ckpt=use_ckpt,
+                    doc_ids=doc_ids,
+                    cu_seqlens=cu_seqlens,
+                    conv_mask=conv_mask,
+                    record_topk_into=last_pass_topk if p == T - 1 else None,
+                )
+            prev_mixer_taps = next_mixer_taps
+            s_prev = h_cur
+
+        self._set_core_lora_state(False)
+
+        # --- Optional Inference-Time `LoopCD-Hidden` right before Coda `L32` ---
+        coda_in = s_prev
+        omega = float(self.loop_cfg.loop_cd_omega if loop_cd_omega is None else loop_cd_omega)
+        if apply_loop_cd and not zero_gates and omega != 0.0 and T >= 2:
+            ref_s = s_0 if self.loop_cfg.loop_cd_ref == "first" else (s_penultimate if s_penultimate is not None else s_0)
+            coda_in = apply_loop_cd_hidden(
+                s_prev,
+                ref_s,
+                omega,
+                hc_count=self.loop_cfg.hc_count,
+                rms_match_streams=self.loop_cfg.loop_cd_rms_match,
+            )
+
+        # --- Coda `core_end .. num_hidden_layers - 1` (`coda_lora` ON iff `not zero_gates`) ---
+        coda_active = not zero_gates
+        self._set_coda_lora_state(coda_active)
+        h_coda = coda_in
+        for lid in range(self.loop_cfg.core_end, n_layers):
+            h_coda = self._run_layer_maybe_ckpt(
+                lid,
+                h_coda,
+                pos_emb,
+                p_eff=None,
+                r_eff=None,
+                is_core_extra=False,
+                use_ckpt=use_ckpt and coda_active,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                conv_mask=conv_mask,
+            )
+        self._set_coda_lora_state(False)
+
+        pre_mix = h_coda if return_pre_mixer else None
+        last_h = self.text_model.hyper_connection_mixer(h_coda)
+
+        jaccard_val: Optional[float] = None
+        if p0_topk and last_pass_topk and len(p0_topk) == len(last_pass_topk):
+            overlaps = []
+            top_k = p0_topk[0].shape[-1]
+            for a_idx, b_idx in zip(p0_topk, last_pass_topk):
+                # Vectorized set overlap fraction `(a & b) / top_k` (`[N, K, 1] == [N, 1, K]`)
+                shared = (a_idx.unsqueeze(-1) == b_idx.unsqueeze(-2)).any(dim=-1).float().mean().item()
+                # Convert shared/K to Jaccard `shared / (2K - shared)`:
+                inter = shared * top_k
+                overlaps.append(inter / max(1e-6, 2.0 * top_k - inter))
+            jaccard_val = float(sum(overlaps) / len(overlaps))
+
+        return LoopedForwardOutput(
+            last_hidden_state=last_h,
+            teacher_hidden_state=teacher_h,
+            pre_mixer_stream=pre_mix,
+            expert_jaccard=jaccard_val,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        *,
+        num_passes: Optional[int] = None,
+        zero_gates: bool = False,
+        anchor_only: bool = False,
+        control_t1: bool = False,
+        return_logits: bool = True,
+        apply_loop_cd: bool = False,
+        loop_cd_omega: Optional[float] = None,
+    ):
+        """Full end-to-end forward from `input_ids` (used in tests, live-stem eval, and generation)."""
+        T = 1 if control_t1 else int(num_passes if num_passes is not None else self.loop_cfg.num_passes)
+        if T == 1 and not control_t1:
+            # Bit-exact unmodified stock path when Prelude is loaded!
+            if not self.prelude_unloaded:
+                self._set_core_lora_state(False)
+                self._set_coda_lora_state(False)
+                anchor = self.produce_boundary_anchor(input_ids, position_ids=position_ids, attention_mask=attention_mask)
+                out = self.forward_from_anchor(
+                    anchor,
+                    position_ids=position_ids,
+                    num_passes=1,
+                    conv_mask=attention_mask.bool() if attention_mask is not None else None,
+                )
+                return self.lm_head(out.last_hidden_state) if return_logits else out
+
+        anchor = self.produce_boundary_anchor(input_ids, position_ids=position_ids, attention_mask=attention_mask)
+        out = self.forward_from_anchor(
+            anchor,
+            position_ids=position_ids,
+            num_passes=T,
+            conv_mask=attention_mask.bool() if attention_mask is not None else None,
+            zero_gates=zero_gates,
+            anchor_only=anchor_only,
+            control_t1=control_t1,
+            apply_loop_cd=apply_loop_cd,
+            loop_cd_omega=loop_cd_omega,
+        )
+        return self.lm_head(out.last_hidden_state) if return_logits else out
+
+    # ==========================================================================
+    # Parameter Groups & Compact Adapter Serialization (`~168 MB`)
+    # ==========================================================================
+
+    def trainable_named_parameters(self) -> List[Tuple[str, nn.Parameter]]:
+        return [(n, p) for n, p in self.named_parameters() if p.requires_grad]
+
+    def parameter_groups(
+        self,
+        base_lr: float = 1e-4,
+        gate_lr_mult: float = 20.0,
+        weight_decay: float = 0.01,
+    ) -> Tuple[List[dict], List[nn.Parameter], List[nn.Parameter]]:
+        """Split trainable params into `(gate_and_norm_params: lr * gate_lr_mult, wd=0)` and `(lora_proj: lr, wd)`."""
+        gate_params: List[nn.Parameter] = []
+        lora_params: List[nn.Parameter] = []
+        gate_suffixes = (
+            "g_state_base",
+            "g_state_pass",
+            "g_state_rem",
+            "g_mix_base",
+            "g_mix_pass",
+            "g_mix_rem",
+            "gamma",
+            "gamma_pass",
+            "gamma_rem",
+            "delta_kappa",
+            "dkappa_pass",
+            "dkappa_rem",
+            "pass_delta",
+            "rem_delta",
+            ".weight",  # GroupedRMSNorm weights inside entry/mixers
+        )
+        for name, param in self.trainable_named_parameters():
+            if name.endswith(gate_suffixes):
+                gate_params.append(param)
+            else:
+                lora_params.append(param)
+
+        groups = [
+            {"params": gate_params, "lr": float(base_lr) * float(gate_lr_mult), "weight_decay": 0.0, "group_name": "gates"},
+            {"params": lora_params, "lr": float(base_lr), "weight_decay": float(weight_decay), "group_name": "lora"},
+        ]
+        return groups, gate_params, lora_params
+
+    @staticmethod
+    def _canonical_loop_key(name: str) -> str:
+        idx = name.find("layers.")
+        return name[idx:] if idx >= 0 else name
+
+    def loop_state_dict(self) -> Dict[str, torch.Tensor]:
+        """Export all trainable loop parameters under canonical portable keys (`layers.{lid}.*`)."""
+        sd: Dict[str, torch.Tensor] = {}
+        for name, param in self.trainable_named_parameters():
+            sd[self._canonical_loop_key(name)] = param.detach().cpu().contiguous()
+        return sd
+
+    def save_loop_checkpoint(self, path: str | Path, *, step: int = 0, extra_meta: Optional[dict] = None) -> Path:
+        ckpt_path = Path(path)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        sd = self.loop_state_dict()
+        st_torch.save_file(sd, str(ckpt_path), metadata={"format": "looped-qwen4-exp-v1"})
+
+        sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+        meta = {
+            "format": "looped-qwen4-exp-v1",
+            "version": 1,
+            "step": int(step),
+            "sha256": sha,
+            "num_tensors": len(sd),
+            "num_parameters": int(sum(t.numel() for t in sd.values())),
+            "loop_config": self.loop_cfg.to_dict(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        ckpt_path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
+        return ckpt_path
+
+    def load_loop_checkpoint(self, path: str | Path, *, verify_sha256: bool = True) -> dict:
+        ckpt_path = Path(path)
+        meta_path = ckpt_path.with_suffix(".json")
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        if verify_sha256 and "sha256" in meta:
+            actual = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+            if actual != meta["sha256"]:
+                raise ValueError(f"Checkpoint SHA-256 mismatch on {ckpt_path}: expected {meta['sha256']}, got {actual}")
+
+        loaded = st_torch.load_file(str(ckpt_path), device="cpu")
+        param_map: Dict[str, nn.Parameter] = {
+            self._canonical_loop_key(name): param for name, param in self.trainable_named_parameters()
+        }
+
+        missing = set(param_map.keys()) - set(loaded.keys())
+        unexpected = set(loaded.keys()) - set(param_map.keys())
+        if missing or unexpected:
+            raise KeyError(f"Loop checkpoint key mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}")
+
+        with torch.no_grad():
+            for k, p in param_map.items():
+                p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
+        return meta

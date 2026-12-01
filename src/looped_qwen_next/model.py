@@ -1129,33 +1129,34 @@ def infer_loop_config_from_ckpt(
 ) -> LoopNextConfig:
     """Construct `LoopNextConfig` from `.json` metadata or directly from safetensor shapes when `.json` is absent."""
     eff_meta = dict(meta or {})
-    if is_alesha_v3_state_dict(tensors) and "loop_config" not in eff_meta:
+    lc_sub = dict(eff_meta["loop_config"]) if isinstance(eff_meta.get("loop_config"), dict) else eff_meta
+    if is_alesha_v3_state_dict(tensors):
         eff_meta.setdefault("version", 3)
-        eff_meta.setdefault("mode", "gated_workspace")
+        lc_sub.setdefault("mode", "gated_workspace")
         core_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("core_steps.")]
         coda_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("coda.")]
-        cs = int(overrides.get("core_start", eff_meta.get("core_start", 16)))
-        ce = int(overrides.get("core_end", eff_meta.get("core_end", cs + (max(core_ids) + 1 if core_ids else 16))))
-        eff_meta.setdefault("core_start", cs)
-        eff_meta.setdefault("core_end", ce)
-        eff_meta.setdefault("coda_lora_layers", max(coda_ids) + 1 if coda_ids else 0)
+        cs = int(overrides.get("core_start", lc_sub.get("core_start", 16)))
+        ce = int(overrides.get("core_end", lc_sub.get("core_end", cs + (max(core_ids) + 1 if core_ids else 16))))
+        lc_sub.setdefault("core_start", cs)
+        lc_sub.setdefault("core_end", ce)
+        lc_sub.setdefault("coda_lora_layers", max(coda_ids) + 1 if coda_ids else 0)
         if "workspace_entry.entry_a" in tensors:
-            eff_meta.setdefault("entry_rank", int(tensors["workspace_entry.entry_a"].shape[0]))
+            lc_sub.setdefault("entry_rank", int(tensors["workspace_entry.entry_a"].shape[0]))
         if "core_steps.0.mixer.mix_a" in tensors:
-            eff_meta.setdefault("mixer_rank", int(tensors["core_steps.0.mixer.mix_a"].shape[0]))
+            lc_sub.setdefault("mixer_rank", int(tensors["core_steps.0.mixer.mix_a"].shape[0]))
         if "workspace_entry.g_state_pass" in tensors:
-            eff_meta.setdefault("max_passes", int(tensors["workspace_entry.g_state_pass"].shape[0]) + 1)
+            lc_sub.setdefault("max_passes", int(tensors["workspace_entry.g_state_pass"].shape[0]) + 1)
         core_lora_a = next(
             (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
             None,
         )
         if core_lora_a is not None:
-            eff_meta.setdefault("lora_rank", int(core_lora_a.shape[0]))
+            lc_sub.setdefault("lora_rank", int(core_lora_a.shape[0]))
         coda_lora_a = next(
             (v for k, v in tensors.items() if k.startswith("coda.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
             None,
         )
-        eff_meta.setdefault("coda_lora_rank", int(coda_lora_a.shape[0]) if coda_lora_a is not None else 0)
+        lc_sub.setdefault("coda_lora_rank", int(coda_lora_a.shape[0]) if coda_lora_a is not None else 0)
         core_gate_a = next(
             (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".mlp.gate.lora_a")),
             None,
@@ -1165,24 +1166,26 @@ def infer_loop_config_from_ckpt(
             None,
         )
         if core_gate_a is not None:
-            eff_meta.setdefault("router_lora_rank", int(core_gate_a.shape[0]))
-            eff_meta.setdefault("lora_moe_router", True)
+            lc_sub.setdefault("router_lora_rank", int(core_gate_a.shape[0]))
+            lc_sub.setdefault("lora_moe_router", True)
         if coda_gate_a is not None:
-            eff_meta.setdefault("coda_router_lora_rank", int(coda_gate_a.shape[0]))
+            lc_sub.setdefault("coda_router_lora_rank", int(coda_gate_a.shape[0]))
         elif core_gate_a is not None:
-            eff_meta.setdefault("coda_router_lora_rank", 0)
+            lc_sub.setdefault("coda_router_lora_rank", 0)
     if "workspace_entry.norm_s.weight" in tensors:
         nsw = tensors["workspace_entry.norm_s.weight"]
         if nsw.ndim == 2:
-            eff_meta.setdefault("hc_count", int(nsw.shape[0]))
-            eff_meta.setdefault("hidden_size", int(nsw.shape[1]))
+            lc_sub.setdefault("hc_count", int(nsw.shape[0]))
+            lc_sub.setdefault("hidden_size", int(nsw.shape[1]))
         elif nsw.ndim == 1:
-            hc_guess = int(eff_meta.get("hc_count", default_hc_count))
-            eff_meta.setdefault("hc_count", hc_guess)
+            hc_guess = int(lc_sub.get("hc_count", default_hc_count))
+            lc_sub.setdefault("hc_count", hc_guess)
             if hc_guess > 0 and nsw.numel() % hc_guess == 0:
-                eff_meta.setdefault("hidden_size", int(nsw.numel() // hc_guess))
-    eff_meta.setdefault("hc_count", int(default_hc_count))
-    eff_meta.setdefault("hidden_size", int(default_hidden_size))
+                lc_sub.setdefault("hidden_size", int(nsw.numel() // hc_guess))
+    lc_sub.setdefault("hc_count", int(default_hc_count))
+    lc_sub.setdefault("hidden_size", int(default_hidden_size))
+    if isinstance(eff_meta.get("loop_config"), dict):
+        eff_meta["loop_config"] = lc_sub
     return LoopNextConfig.from_dict(eff_meta, **overrides)
 
 

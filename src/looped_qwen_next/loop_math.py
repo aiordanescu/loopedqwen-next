@@ -120,13 +120,15 @@ class LoopNextConfig:
     def from_dict(cls, raw: dict, **overrides) -> "LoopNextConfig":
         has_nested = isinstance(raw, dict) and "loop_config" in raw
         d = dict(raw["loop_config"] if has_nested else (raw or {}))
-        is_v3_flat = (not has_nested) and bool(
-            d.get("version") == 3
+        top_ver = raw.get("version") if isinstance(raw, dict) else None
+        is_v3_schema = bool(
+            top_ver == 3
+            or d.get("version") == 3
             or "lora_moe_router" in d
             or "router_lora_rank" in d
             or (d.get("mode") == "gated_workspace" and "mixer_layers" not in d)
         )
-        if is_v3_flat:
+        if is_v3_schema:
             cs = int(d.get("core_start", 16))
             ce = int(d.get("core_end", 32))
             d.setdefault("mixer_layers", tuple(range(cs, ce)))

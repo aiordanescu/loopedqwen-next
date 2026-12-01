@@ -196,13 +196,14 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
     has_nested = "loop_config" in meta
     lc = dict(meta["loop_config"] if has_nested else meta)
 
-    is_v3_flat = (not has_nested) and bool(
-        lc.get("version") == 3
+    is_v3_schema = bool(
+        meta.get("version") == 3
+        or lc.get("version") == 3
         or "lora_moe_router" in lc
         or "router_lora_rank" in lc
         or (lc.get("mode") == "gated_workspace" and "mixer_layers" not in lc)
     )
-    if is_v3_flat:
+    if is_v3_schema:
         cs_v3 = int(lc.get("core_start", 16))
         ce_v3 = int(lc.get("core_end", 32))
         lc.setdefault("mixer_layers", tuple(range(cs_v3, ce_v3)))

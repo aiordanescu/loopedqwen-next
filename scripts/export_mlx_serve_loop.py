@@ -25,24 +25,46 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from looped_qwen_next.loop_math import LoopNextConfig  # noqa: E402
+from looped_qwen_next.model import (  # noqa: E402
+    convert_alesha_v3_state_dict,
+    infer_loop_config_from_ckpt,
+    is_alesha_v3_state_dict,
+    resolve_checkpoint_spec,
+)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pre-fold LoopedQwen4Exp checkpoint for mlx-serve qwen4_exp runtime")
-    ap.add_argument("--ckpt", required=True, help="Input ckpt_XXXX.safetensors from train_fp8_sft / train_fp8_rlvr")
+    ap.add_argument(
+        "--ckpt",
+        required=True,
+        help="Input ckpt_XXXX.safetensors or HF spec (e.g. alesha-pro/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors)",
+    )
     ap.add_argument("--out-dir", required=True, help="Output directory for mlx-serve sidecar bundle")
     ap.add_argument("--num-passes", type=int, default=3)
-    ap.add_argument("--cd-omega", type=float, default=0.15)
+    ap.add_argument("--cd-omega", type=float, default=None, help="LoopCD omega override (defaults to checkpoint config)")
     ap.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     args = ap.parse_args()
 
-    ckpt_path = Path(ckpt_str := str(args.ckpt))
-    meta_path = ckpt_path.with_suffix(".json")
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    lcfg = LoopNextConfig.from_dict(meta)
+    ckpt_path, meta_path = resolve_checkpoint_spec(str(args.ckpt))
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
+    raw_loaded = st_torch.load_file(str(ckpt_path), device="cpu")
+    was_alesha_v3 = is_alesha_v3_state_dict(raw_loaded)
+    lcfg = infer_loop_config_from_ckpt(meta, raw_loaded)
+    cd_omega = float(lcfg.loop_cd_omega if args.cd_omega is None else args.cd_omega)
     out_dt = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
 
-    raw = st_torch.load_file(ckpt_str, device="cpu")
+    if was_alesha_v3:
+        raw, bridges = convert_alesha_v3_state_dict(
+            raw_loaded,
+            core_start=lcfg.core_start,
+            core_end=lcfg.core_end,
+            hc_count=lcfg.hc_count,
+            hidden_size=lcfg.hidden_size,
+        )
+    else:
+        raw = raw_loaded
+        bridges = {}
     T = int(args.num_passes)
     exported: Dict[str, torch.Tensor] = {}
 
@@ -100,6 +122,9 @@ def main() -> None:
             exported[f"coda.{base_k}.a_t"] = a.to(out_dt).t().contiguous()
             exported[f"coda.{base_k}.b_eff_t"] = b_eff.t().contiguous()
 
+    for bk, bt in bridges.items():
+        exported[bk] = bt.to(out_dt).contiguous() if bt.ndim >= 2 else bt.float().contiguous()
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_st = out_dir / "loop_adapter_mlx.safetensors"
@@ -109,6 +134,7 @@ def main() -> None:
     sidecar = {
         "format": "mlx_serve_looped_qwen4_exp_v1",
         "source_ckpt": ckpt_path.name,
+        "source_schema": "alesha_v3" if was_alesha_v3 else "looped_qwen4_exp_v1",
         "sha256": sha,
         "num_passes": T,
         "core_start": lcfg.core_start,
@@ -116,10 +142,15 @@ def main() -> None:
         "hc_count": lcfg.hc_count,
         "hidden_size": lcfg.hidden_size,
         "mixer_layers": list(lcfg.mixer_layers),
+        "mixer_source": lcfg.mixer_source,
+        "s_hat_mode": lcfg.s_hat_mode,
         "coda_lora_layers": lcfg.coda_lora_layers,
         "gate_lora_rank": lcfg.gate_lora_rank,
-        "loop_cd_omega": args.cd_omega,
+        "coda_gate_lora_rank": lcfg.coda_gate_lora_rank,
+        "loop_cd_omega": cd_omega,
         "loop_cd_ref": lcfg.loop_cd_ref,
+        "loop_cd_rms_mode": lcfg.loop_cd_rms_mode,
+        "has_dflash_bridges": bool(bridges),
         "dtype": args.dtype,
         "tensor_count": len(exported),
     }

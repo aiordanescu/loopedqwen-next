@@ -1027,5 +1027,362 @@ def test_v2_upgrades_compaction_router_lora_and_pipeline_packed():
     assert all(mod._eval_b_is_zero is None for mod in m_v2._core_loras + m_v2._coda_loras)
     ckpt_tmp.unlink(missing_ok=True)
 
+    # Case D: verify `ce_doc_norm="sqrt"` (`1 / sqrt(n_sup)`) in `collate_packed_anchor_bin`
+    from scripts.train_fp8_sft import collate_packed_anchor_bin
+    st_sqrt = BoundaryAnchorStore(Path("/tmp/test_sqrt_ce_store"))
+    m_short = st_sqrt.write_entry(row_id="d_short", anchor_h=torch.randn(6, 512, dtype=torch.bfloat16), input_ids=torch.arange(6), prompt_len=2)
+    m_long = st_sqrt.write_entry(row_id="d_long", anchor_h=torch.randn(18, 512, dtype=torch.bfloat16), input_ids=torch.arange(18), prompt_len=2)
+    b_sqrt = collate_packed_anchor_bin(st_sqrt, [m_short, m_long], 32, 512, torch.device("cpu"), ce_doc_norm="sqrt")
+    # d_short has 4 valid targets -> w_tok = 1 / sqrt(4) = 0.5 -> sum = 2.0
+    # d_long has 16 valid targets -> w_tok = 1 / sqrt(16) = 0.25 -> sum = 4.0
+    import shutil
+    shutil.rmtree("/tmp/test_sqrt_ce_store", ignore_errors=True)
+    assert abs(float(b_sqrt["ce_weights"].sum().item()) - 6.0) < 1e-5
+
+
+def test_alesha_v3_checkpoint_dual_format_bit_exact_parity(tmp_path: Path):
+    """Verify bit-for-bit parity when loading an `alesha-pro/Looped-Qwen3.8-Flash-Next` (`version: 3`)
+    checkpoint (`core_steps.*`, `coda.*`, `dflash_bridges.*`, 1.0-centered RMSNorms, `mul_ref_rms` s_hat,
+    `core_exit` 16-layer cross-pass mixers, Core+Coda router LoRAs, and global `LoopCD-Hidden`) across:
+      1. Direct reference math matching `alesha-pro/Strata` (`HCPreFoldedWorkspaceEntry` + `HCPreFoldedCrossPassMixer` + global `LoopCD`)
+      2. `LoopedQwen4Exp.from_checkpoint(...)` (`forward` + `forward_from_anchor_pipeline`)
+      3. `BatchedLoopedKVGenerator` (cached prefill + decode)
+      4. `vllm_looped_qwen4_exp` (`resolve_vllm_loop_config` + `LoopedQwen4ExpController`)
+      5. `scripts/export_mlx_serve_loop.py` sidecar export
+    """
+    import json
+    import subprocess
+    import sys
+    import safetensors.torch as st_torch
+    from looped_qwen_next.infer_cache import BatchedLoopedKVGenerator, forward_from_anchor_pipeline
+    from vllm_looped_qwen4_exp.modeling_looped_qwen4_exp import resolve_vllm_loop_config
+
+    cfg, base_lm = make_tiny_qwen4_exp(num_layers=12, dtype=torch.float32, seed=515)
+    hc, hd = int(cfg.hc_count), int(cfg.hidden_size)
+    stream_dim = hc * hd
+    cs, ce = 4, 8
+    coda_len = 2  # L8..9 adapted, L10..11 frozen
+    max_passes = 8
+    n_slots = max_passes - 1  # 7 slots (0..6), with t_max=None -> unclamped across all 7 slots!
+    rank_entry, rank_mix, rank_lora = 12, 12, 4
+    lora_alpha = 8.0
+
+    # Synthesize non-trivial `alesha-pro` version-3 checkpoint tensors (including norm_s.weight != 1.0 so s_hat formula is tested!)
+    gen_rng = torch.Generator().manual_seed(20261201)
+    v3_sd = {
+        "workspace_entry.entry_a": torch.randn((rank_entry, 2 * stream_dim), generator=gen_rng) * 0.08,
+        "workspace_entry.entry_b": torch.randn((stream_dim, rank_entry), generator=gen_rng) * 0.08,
+        "workspace_entry.norm_s.weight": 1.0 + torch.randn((stream_dim,), generator=gen_rng) * 0.35,
+        "workspace_entry.norm_a.weight": 1.0 + torch.randn((stream_dim,), generator=gen_rng) * 0.35,
+        "workspace_entry.g_state_base": torch.randn((stream_dim,), generator=gen_rng) * 0.4,
+        "workspace_entry.g_state_pass": torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.2,
+        "workspace_entry.g_state_rem": torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.2,
+        "workspace_entry.g_mix_base": torch.randn((stream_dim,), generator=gen_rng) * 0.3,
+        "workspace_entry.g_mix_pass": torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.15,
+        "workspace_entry.g_mix_rem": torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.15,
+        # Optional DFlash2 draft bridges present in ckpt_final.safetensors
+        "dflash_bridges.layer_5.norm.weight": torch.ones((hd,)),
+        "dflash_bridges.layer_5.proj_a": torch.randn((8, hd), generator=gen_rng) * 0.05,
+        "dflash_bridges.layer_5.proj_b": torch.randn((hd, 8), generator=gen_rng) * 0.05,
+    }
+
+    def _add_lora(prefix: str, in_f: int, out_f: int, with_pass: bool) -> None:
+        v3_sd[f"{prefix}.lora_a"] = torch.randn((rank_lora, in_f), generator=gen_rng) * 0.1
+        v3_sd[f"{prefix}.lora_b"] = torch.randn((out_f, rank_lora), generator=gen_rng) * 0.1
+        if with_pass:
+            v3_sd[f"{prefix}.pass_delta"] = torch.randn((n_slots, rank_lora), generator=gen_rng) * 0.2
+            v3_sd[f"{prefix}.rem_delta"] = torch.randn((n_slots, rank_lora), generator=gen_rng) * 0.2
+
+    for i in range(ce - cs):
+        lid = cs + i
+        layer = base_lm.model.layers[lid]
+        mpfx = f"core_steps.{i}.mixer"
+        v3_sd[f"{mpfx}.norm.weight"] = 1.0 + torch.randn((stream_dim,), generator=gen_rng) * 0.3
+        v3_sd[f"{mpfx}.mix_a"] = torch.randn((rank_mix, stream_dim), generator=gen_rng) * 0.08
+        v3_sd[f"{mpfx}.mix_b"] = torch.randn((stream_dim, rank_mix), generator=gen_rng) * 0.08
+        v3_sd[f"{mpfx}.gamma"] = torch.randn((stream_dim,), generator=gen_rng) * 0.25
+        v3_sd[f"{mpfx}.delta_kappa"] = torch.randn((stream_dim,), generator=gen_rng) * 0.15
+        v3_sd[f"{mpfx}.gamma_pass"] = torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.1
+        v3_sd[f"{mpfx}.gamma_rem"] = torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.1
+        v3_sd[f"{mpfx}.dkappa_pass"] = torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.1
+        v3_sd[f"{mpfx}.dkappa_rem"] = torch.randn((n_slots, stream_dim), generator=gen_rng) * 0.1
+
+        lpfx = f"core_steps.{i}.layer"
+        if layer.layer_type == "linear_attention":
+            for s in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+                lin = getattr(layer.linear_attn, s)
+                _add_lora(f"{lpfx}.linear_attn.{s}", lin.in_features, lin.out_features, True)
+        else:
+            for s in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                lin = getattr(layer.self_attn, s)
+                _add_lora(f"{lpfx}.self_attn.{s}", lin.in_features, lin.out_features, True)
+        for s in ("gate_proj", "up_proj", "down_proj"):
+            lin = getattr(layer.mlp.shared_expert, s)
+            _add_lora(f"{lpfx}.mlp.shared_expert.{s}", lin.in_features, lin.out_features, True)
+        _add_lora(f"{lpfx}.mlp.gate", hd, int(cfg.num_experts), True)
+
+    for j in range(coda_len):
+        lid = ce + j
+        layer = base_lm.model.layers[lid]
+        cpfx = f"coda.{j}"
+        if layer.layer_type == "linear_attention":
+            for s in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+                lin = getattr(layer.linear_attn, s)
+                _add_lora(f"{cpfx}.linear_attn.{s}", lin.in_features, lin.out_features, False)
+        else:
+            for s in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                lin = getattr(layer.self_attn, s)
+                _add_lora(f"{cpfx}.self_attn.{s}", lin.in_features, lin.out_features, False)
+        for s in ("gate_proj", "up_proj", "down_proj"):
+            lin = getattr(layer.mlp.shared_expert, s)
+            _add_lora(f"{cpfx}.mlp.shared_expert.{s}", lin.in_features, lin.out_features, False)
+        _add_lora(f"{cpfx}.mlp.gate", hd, int(cfg.num_experts), False)
+
+    v3_meta = {
+        "version": 3,
+        "mode": "gated_workspace",
+        "core_start": cs,
+        "core_end": ce,
+        "coda_lora_layers": coda_len,
+        "entry_rank": rank_entry,
+        "mixer_rank": rank_mix,
+        "lora_rank": rank_lora,
+        "lora_alpha": lora_alpha,
+        "lora_moe_router": True,
+        "router_lora_rank": rank_lora,
+        "per_pass_conditioning": True,
+        "max_passes": max_passes,
+        "t_max": None,
+        "loop_cd_omega": 0.2,
+        "loop_cd_ref": "prev",
+        "loop_cd_rms_match": True,
+    }
+    ckpt_path = tmp_path / "ckpt_final.safetensors"
+    st_torch.save_file(v3_sd, str(ckpt_path))
+    ckpt_path.with_suffix(".json").write_text(json.dumps(v3_meta, indent=2), encoding="utf-8")
+
+    # 1. Compute standalone ground-truth logits using `alesha-pro`'s exact equations (`T=1` and `T=6` to exercise slot > 2!)
+    def _alesha_grouped_std_norm(x: torch.Tensor, w_flat: torch.Tensor) -> torch.Tensor:
+        g = x.float().reshape(*x.shape[:-1], hc, hd)
+        normed = g * torch.rsqrt(torch.mean(g * g, dim=-1, keepdim=True) + 1e-6)
+        return normed.reshape(x.shape) * w_flat.float()
+
+    def _alesha_entry(anc: torch.Tensor, sp: torch.Tensor, p_idx: int, rem_idx: int) -> torch.Tensor:
+        af, sf = anc.float(), sp.float()
+        ns = _alesha_grouped_std_norm(sf, v3_sd["workspace_entry.norm_s.weight"])
+        na = _alesha_grouped_std_norm(af, v3_sd["workspace_entry.norm_a.weight"])
+        ag = af.reshape(*af.shape[:-1], hc, hd)
+        rms_ps = torch.sqrt(torch.mean(ag * ag, dim=-1, keepdim=True) + 1e-6).expand_as(ag).reshape(af.shape)
+        s_hat = ns * rms_ps
+        delta = F.linear(F.linear(torch.cat([ns, na], dim=-1), v3_sd["workspace_entry.entry_a"]), v3_sd["workspace_entry.entry_b"])
+        gs = v3_sd["workspace_entry.g_state_base"] + v3_sd["workspace_entry.g_state_pass"][p_idx] + v3_sd["workspace_entry.g_state_rem"][rem_idx]
+        gm = v3_sd["workspace_entry.g_mix_base"] + v3_sd["workspace_entry.g_mix_pass"][p_idx] + v3_sd["workspace_entry.g_mix_rem"][rem_idx]
+        return (af + torch.tanh(gs) * (s_hat - af) + gm * delta).to(anc.dtype)
+
+    def _alesha_mixer(x: torch.Tensor, mp: torch.Tensor, step_i: int, p_idx: int, rem_idx: int) -> torch.Tensor:
+        pfx = f"core_steps.{step_i}.mixer."
+        u = _alesha_grouped_std_norm(mp, v3_sd[pfx + "norm.weight"])
+        delta = F.linear(F.linear(u, v3_sd[pfx + "mix_a"]), v3_sd[pfx + "mix_b"])
+        g = v3_sd[pfx + "gamma"] + v3_sd[pfx + "gamma_pass"][p_idx] + v3_sd[pfx + "gamma_rem"][rem_idx]
+        dk = v3_sd[pfx + "delta_kappa"] + v3_sd[pfx + "dkappa_pass"][p_idx] + v3_sd[pfx + "dkappa_rem"][rem_idx]
+        xf = x.float()
+        return (xf + dk * xf + g * delta).to(x.dtype)
+
+    def _bake_layer(src_layer, key_pfx: str, p_idx=None, rem_idx=None):
+        lay = copy.deepcopy(src_layer).eval()
+        from looped_qwen_next.h200_kernels import FP8RoutedExperts
+
+        lay.mlp.experts = FP8RoutedExperts.from_hf_experts(lay.mlp.experts)
+        scale = lora_alpha / float(rank_lora)
+
+        def _fold_weight(w: torch.Tensor, sub: str) -> torch.Tensor:
+            a = v3_sd[f"{key_pfx}.{sub}.lora_a"].float()
+            b = v3_sd[f"{key_pfx}.{sub}.lora_b"].float()
+            gate = torch.ones(rank_lora, dtype=torch.float32)
+            if p_idx is not None:
+                gate = gate + v3_sd[f"{key_pfx}.{sub}.pass_delta"][p_idx] + v3_sd[f"{key_pfx}.{sub}.rem_delta"][rem_idx]
+            return (w.float() + (b * (gate.unsqueeze(0) * scale)) @ a).to(w.dtype)
+
+        with torch.no_grad():
+            if lay.layer_type == "linear_attention":
+                for s in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+                    lin = getattr(lay.linear_attn, s)
+                    lin.weight.copy_(_fold_weight(lin.weight, f"linear_attn.{s}"))
+            else:
+                for s in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    lin = getattr(lay.self_attn, s)
+                    lin.weight.copy_(_fold_weight(lin.weight, f"self_attn.{s}"))
+            for s in ("gate_proj", "up_proj", "down_proj"):
+                lin = getattr(lay.mlp.shared_expert, s)
+                lin.weight.copy_(_fold_weight(lin.weight, f"mlp.shared_expert.{s}"))
+            lay.mlp.gate.weight.copy_(_fold_weight(lay.mlp.gate.weight, "mlp.gate"))
+        return lay
+
+    ref_helper = LoopedQwen4Exp(copy.deepcopy(base_lm), make_tiny_loop_cfg(num_passes=3)).eval()
+    ids = torch.randint(3, 90, (1, 10), dtype=torch.long)
+    T_test = 6  # Exercises slots 0..4 (`> 2`), proving `t_max=None` keeps all 7 slots unclamped!
+
+    with torch.no_grad():
+        stock_logits = base_lm(ids).logits.clone()
+        pos3 = torch.arange(ids.shape[1]).view(1, 1, -1).expand(3, 1, -1)
+        pos_emb = base_lm.model.rotary_emb(base_lm.model.embed_tokens(ids), pos3)
+        h = base_lm.model.embed_tokens(ids).repeat(1, 1, hc)
+        for lid in range(cs):
+            lay0 = copy.deepcopy(base_lm.model.layers[lid]).eval()
+            from looped_qwen_next.h200_kernels import FP8RoutedExperts
+
+            lay0.mlp.experts = FP8RoutedExperts.from_hf_experts(lay0.mlp.experts)
+            h = ref_helper._run_single_layer(lay0, h, pos_emb, ple_input_ids=ids)
+        anc_ref = h.clone()
+        for lid in range(cs, ce):
+            lay0 = copy.deepcopy(base_lm.model.layers[lid]).eval()
+            from looped_qwen_next.h200_kernels import FP8RoutedExperts
+
+            lay0.mlp.experts = FP8RoutedExperts.from_hf_experts(lay0.mlp.experts)
+            h = ref_helper._run_single_layer(lay0, h, pos_emb)
+        m0 = h.clone()
+        m_prev = m0
+        m_penult = m0
+        for p in range(1, T_test):
+            m_penult = m_prev
+            p_idx, rem_idx = p - 1, T_test - 1 - p
+            x = _alesha_entry(anc_ref, m_prev, p_idx, rem_idx)
+            for i in range(ce - cs):
+                x = _alesha_mixer(x, m_prev, i, p_idx, rem_idx)
+                baked = _bake_layer(base_lm.model.layers[cs + i], f"core_steps.{i}.layer", p_idx, rem_idx)
+                x = ref_helper._run_single_layer(baked, x, pos_emb)
+            m_prev = x
+        # Global LoopCD-Hidden across full `[B, S, 4 * D]` (`ref="prev"`, `omega=0.2`)
+        mf, rf = m_prev.float(), m_penult.float()
+        ext = mf + 0.2 * (mf - rf)
+        ext = ext * (torch.sqrt(torch.mean(mf * mf, dim=-1, keepdim=True) + 1e-6) / torch.sqrt(torch.mean(ext * ext, dim=-1, keepdim=True) + 1e-6))
+        hcoda = ext.to(m_prev.dtype)
+        for lid in range(ce, cfg.num_hidden_layers):
+            if lid < ce + coda_len:
+                lay_c = _bake_layer(base_lm.model.layers[lid], f"coda.{lid - ce}")
+            else:
+                lay_c = copy.deepcopy(base_lm.model.layers[lid]).eval()
+                from looped_qwen_next.h200_kernels import FP8RoutedExperts
+
+                lay_c.mlp.experts = FP8RoutedExperts.from_hf_experts(lay_c.mlp.experts)
+            hcoda = ref_helper._run_single_layer(lay_c, hcoda, pos_emb)
+        alesha_ref_logits = base_lm.lm_head(base_lm.model.hyper_connection_mixer(hcoda))
+
+    # 2. Load via `LoopedQwen4Exp.from_checkpoint` (both from `.safetensors` + `.json`, AND from bare `.safetensors` without `.json`!)
+    our_model = LoopedQwen4Exp.from_checkpoint(copy.deepcopy(base_lm), ckpt_path).eval()
+    assert len(our_model.dflash_bridges) == 3
+    assert our_model.loop_cfg.s_hat_mode == "mul_ref_rms"
+    assert our_model.loop_cfg.mixer_source == "core_exit"
+    assert our_model.loop_cfg.loop_cd_rms_mode == "global"
+    assert our_model.loop_cfg.coda_gate_lora_rank == rank_lora
+
+    with torch.no_grad():
+        our_t1 = our_model(ids, num_passes=1)
+        our_t6 = our_model(ids, num_passes=T_test, apply_loop_cd=True, loop_cd_omega=0.2, loop_cd_ref="prev")
+        anc_our = our_model.produce_boundary_anchor(ids)
+        pipe_h, _ = forward_from_anchor_pipeline(our_model, anc_our, num_passes=T_test, return_teacher_coda=False)
+        our_t6_nocd = our_model(ids, num_passes=T_test, apply_loop_cd=False)
+
+    assert torch.allclose(our_t1, stock_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(our_t6, alesha_ref_logits, atol=1e-5, rtol=1e-5), (our_t6 - alesha_ref_logits).abs().max().item()
+    assert torch.allclose(our_model.lm_head(pipe_h), our_t6_nocd, atol=1e-5, rtol=1e-5)
+
+    # Also verify bare `.safetensors` without `.json` infers exact topology!
+    bare_ckpt = tmp_path / "bare_only.safetensors"
+    st_torch.save_file(v3_sd, str(bare_ckpt))
+    bare_model = LoopedQwen4Exp.from_checkpoint(copy.deepcopy(base_lm), bare_ckpt, core_start=cs, lora_alpha=lora_alpha).eval()
+    with torch.no_grad():
+        assert torch.allclose(bare_model(ids, num_passes=T_test, apply_loop_cd=False), our_t6_nocd, atol=1e-5, rtol=1e-5)
+
+    # 3. Verify `BatchedLoopedKVGenerator` (cached prefill + decode) matches `alesha_ref_logits`!
+    gen = BatchedLoopedKVGenerator(our_model)
+    from transformers.cache_utils import DynamicCache
+
+    b_cache = DynamicCache(config=cfg)
+    e_caches = [DynamicCache(config=cfg) for _ in range(T_test - 1)]
+    cs_hist = {}
+    with torch.no_grad():
+        p_log = gen.step_cached(
+            ids[:, :7],
+            torch.arange(7).unsqueeze(0),
+            b_cache,
+            e_caches,
+            cs_hist,
+            num_passes=T_test,
+            apply_loop_cd=True,
+            loop_cd_omega=0.2,
+            loop_cd_ref="prev",
+            return_all_logits=True,
+        )
+        d_logs = [p_log]
+        for t_i in range(7, 10):
+            d_logs.append(
+                gen.step_cached(
+                    ids[:, t_i : t_i + 1],
+                    torch.tensor([[t_i]]),
+                    b_cache,
+                    e_caches,
+                    cs_hist,
+                    num_passes=T_test,
+                    apply_loop_cd=True,
+                    loop_cd_omega=0.2,
+                    loop_cd_ref="prev",
+                    return_all_logits=False,
+                )
+            )
+        kv_logits = torch.cat(d_logs, dim=1)
+    assert torch.allclose(kv_logits, alesha_ref_logits, atol=1e-4, rtol=1e-4), (kv_logits - alesha_ref_logits).abs().max().item()
+
+    # 4. Verify `vllm_looped_qwen4_exp` (`resolve_vllm_loop_config` with `looped_qwen` override + `LoopedQwen4ExpController`)!
+    cfg_vllm_hf = copy.deepcopy(cfg)
+    cfg_vllm_hf.looped_qwen = {"ckpt_path": str(ckpt_path), "num_passes": T_test, "loop_cd_omega": 0.2, "loop_cd_ref": "prev"}
+    rcfg = resolve_vllm_loop_config(cfg_vllm_hf)
+    assert rcfg.s_hat_mode == "mul_ref_rms" and rcfg.mixer_source == "core_exit" and rcfg.loop_cd_rms_mode == "global"
+
+    vllm_base = copy.deepcopy(base_lm).eval()
+    for lid in range(cfg.num_hidden_layers):
+        from looped_qwen_next.h200_kernels import FP8RoutedExperts
+
+        vllm_base.model.layers[lid].mlp.experts = FP8RoutedExperts.from_hf_experts(vllm_base.model.layers[lid].mlp.experts)
+    extra_lists = [
+        torch.nn.ModuleList([copy.deepcopy(vllm_base.model.layers[lid]) for lid in range(cs, ce)])
+        for _ in range(T_test - 1)
+    ]
+    ctrl = LoopedQwen4ExpController(
+        base_layers=vllm_base.model.layers,
+        extra_pass_layers=extra_lists,
+        final_mixer=vllm_base.model.hyper_connection_mixer,
+        rcfg=rcfg,
+        text_cfg=cfg,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    ).eval()
+    with torch.no_grad():
+        s_init = vllm_base.model.embed_tokens(ids).repeat(1, 1, hc)
+        vllm_h = ctrl.run_recurrent_trunk(
+            s_init,
+            lambda lay, sh, _l: ref_helper._run_single_layer(lay, sh, pos_emb, ple_input_ids=ids),
+            apply_loop_cd=True,
+        )
+        vllm_logits = vllm_base.lm_head(vllm_h)
+    assert torch.allclose(vllm_logits, alesha_ref_logits, atol=1e-5, rtol=1e-5), (vllm_logits - alesha_ref_logits).abs().max().item()
+
+    # 5. Verify `scripts/export_mlx_serve_loop.py` exports `alesha_v3` cleanly!
+    mlx_out = tmp_path / "mlx_v3_export"
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        [sys.executable, str(root / "scripts" / "export_mlx_serve_loop.py"), "--ckpt", str(ckpt_path), "--out-dir", str(mlx_out), "--num-passes", "3"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sidecar = json.loads((mlx_out / "loop_adapter_mlx.json").read_text(encoding="utf-8"))
+    assert sidecar["source_schema"] == "alesha_v3"
+    assert sidecar["s_hat_mode"] == "mul_ref_rms"
+    assert sidecar["mixer_source"] == "core_exit"
+    assert sidecar["loop_cd_rms_mode"] == "global"
+    assert sidecar["has_dflash_bridges"] is True
+
+
 
 

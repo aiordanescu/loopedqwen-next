@@ -41,6 +41,29 @@ def register_vllm_looped_qwen4_exp() -> None:
     ModelRegistry.register_model("LoopedQwen4ExpForCausalLM", causal_ref)
     ModelRegistry.register_model("LoopedQwen4ExpForConditionalGeneration", cond_ref)
 
+    # Register vLLM V1 hybrid-cache & PLE CPU-offload mappings for LoopedQwen4Exp
+    try:
+        from vllm.model_executor.models import config as _model_cfg
+
+        cfg_map = getattr(_model_cfg, "MODELS_CONFIG_MAP", None)
+        if isinstance(cfg_map, dict):
+            if "Qwen4ExpForCausalLM" in cfg_map:
+                cfg_map["LoopedQwen4ExpForCausalLM"] = cfg_map["Qwen4ExpForCausalLM"]
+            if "Qwen4ExpForConditionalGeneration" in cfg_map:
+                cfg_map["LoopedQwen4ExpForConditionalGeneration"] = cfg_map["Qwen4ExpForConditionalGeneration"]
+    except Exception:
+        pass
+
+    try:
+        from vllm.config import engram as _engram_cfg
+
+        ngram_fields = getattr(_engram_cfg, "_NGRAM_LAYER_FIELDS", None)
+        if isinstance(ngram_fields, dict):
+            ngram_fields["LoopedQwen4ExpForCausalLM"] = "ple_layer_ids"
+            ngram_fields["LoopedQwen4ExpForConditionalGeneration"] = "ple_layer_ids"
+    except Exception:
+        pass
+
     # When VLLM_LOOPED_CKPT is active, optionally alias stock Qwen4Exp architectures so
     # `vllm serve Qwen/Qwen3.8-Flash-Next-FP8` works directly without --hf-overrides.
     if os.environ.get("VLLM_LOOPED_CKPT", "").strip() and os.environ.get(

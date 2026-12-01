@@ -437,10 +437,11 @@ def main() -> None:
         ple_device="cpu",
         compute_dtype=torch.bfloat16,
     )
-    loop_cfg = LoopNextConfig(core_start=16, core_end=32, num_passes=3, max_trained_passes=4, mixer_layers=(19, 23, 27, 31))
-    loop_model = LoopedQwen4Exp(pipe_lm, loop_cfg).eval()
-    if args.ckpt and Path(args.ckpt).exists():
-        loop_model.load_loop_checkpoint(args.ckpt, verify_sha256=True)
+    if args.ckpt:
+        loop_model = LoopedQwen4Exp.from_checkpoint(pipe_lm, args.ckpt, verify_sha256=True).eval()
+    else:
+        loop_cfg = LoopNextConfig(core_start=16, core_end=32, num_passes=3, max_trained_passes=4, mixer_layers=(19, 23, 27, 31))
+        loop_model = LoopedQwen4Exp(pipe_lm, loop_cfg).eval()
 
     gen = BatchedLoopedKVGenerator(loop_model)
     evaluate_on_loaded_generator(

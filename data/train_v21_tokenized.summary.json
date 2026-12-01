@@ -1,0 +1,27 @@
+{
+  "total_rows": 403,
+  "by_bucket": {
+    "val": 44,
+    "sup": 263,
+    "ret": 96
+  },
+  "sup_by_effort_docs": {
+    "medium": 54,
+    "direct": 61,
+    "low": 41,
+    "xhigh": 107
+  },
+  "ret_by_effort_docs": {
+    "xhigh": 28,
+    "direct": 31,
+    "low": 21,
+    "medium": 16
+  },
+  "tokens_by_bucket": {
+    "sup": 1197037,
+    "ret": 234318,
+    "val": 282384
+  },
+  "est_sup_bins_at_18432": 71.4,
+  "val_preserved_exact_44": true
+}

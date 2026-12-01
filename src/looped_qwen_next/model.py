@@ -273,6 +273,7 @@ class LoopedQwen4Exp(nn.Module):
             rank=loop_cfg.entry_rank,
             max_extra_passes=loop_cfg.max_extra_passes,
             per_pass_conditioning=loop_cfg.per_pass_conditioning,
+            s_hat_mode=loop_cfg.s_hat_mode,
         ).to(dev)
 
         self.cross_pass_mixers = nn.ModuleDict(
@@ -304,7 +305,7 @@ class LoopedQwen4Exp(nn.Module):
             )
 
         coda_end = min(n_layers, loop_cfg.core_end + loop_cfg.coda_lora_layers)
-        if loop_cfg.coda_lora_rank > 0:
+        if loop_cfg.coda_lora_rank > 0 or loop_cfg.coda_gate_lora_rank > 0:
             for lid in range(loop_cfg.core_end, coda_end):
                 self._coda_loras.extend(
                     self._wrap_layer_linears(
@@ -312,11 +313,12 @@ class LoopedQwen4Exp(nn.Module):
                         rank=loop_cfg.coda_lora_rank,
                         alpha=loop_cfg.lora_alpha,
                         max_extra_passes=0,
-                        gate_rank=0,  # Keep MoE router adaptation strictly inside recurrent Core
+                        gate_rank=loop_cfg.coda_gate_lora_rank,
                     )
                 )
 
         self.prelude_unloaded = False
+        self.dflash_bridges: Dict[str, torch.Tensor] = {}
 
     def unwrap_adapters(self) -> nn.Module:
         """Restore `base_causal_lm` linear & router modules in-place so another `LoopNextConfig` can wrap it cleanly."""
@@ -370,20 +372,21 @@ class LoopedQwen4Exp(nn.Module):
             wrapped.append(w)
             return w
 
-        if layer.layer_type == "linear_attention":
-            la = layer.linear_attn
-            for site in GDN_LORA_SITES:
-                setattr(la, site, _make(getattr(la, site)))
-        else:
-            sa = layer.self_attn
-            for site in QSA_LORA_SITES:
-                setattr(sa, site, _make(getattr(sa, site)))
-            # Note: `sa.indexer.index_qk_proj` feeds hard `topk().indices` with no continuous score
-            # multiplier in `qwen4_exp`, so standard CE/KL/RLVR gives it `grad=None`; keep it frozen.
+        if rank > 0:
+            if layer.layer_type == "linear_attention":
+                la = layer.linear_attn
+                for site in GDN_LORA_SITES:
+                    setattr(la, site, _make(getattr(la, site)))
+            else:
+                sa = layer.self_attn
+                for site in QSA_LORA_SITES:
+                    setattr(sa, site, _make(getattr(sa, site)))
+                # Note: `sa.indexer.index_qk_proj` feeds hard `topk().indices` with no continuous score
+                # multiplier in `qwen4_exp`, so standard CE/KL/RLVR gives it `grad=None`; keep it frozen.
 
-        sh = layer.mlp.shared_expert
-        for site in SHARED_MLP_LORA_SITES:
-            setattr(sh, site, _make(getattr(sh, site)))
+            sh = layer.mlp.shared_expert
+            for site in SHARED_MLP_LORA_SITES:
+                setattr(sh, site, _make(getattr(sh, site)))
 
         if gate_rank > 0:
             router_wrap = LoRARouterWrapper(
@@ -628,6 +631,7 @@ class LoopedQwen4Exp(nn.Module):
 
         # --- Pass 0 (Frozen Stem: `core_lora` OFF, detached from autograd!) ---
         p0_topk: Optional[List[torch.Tensor]] = [] if (track_expert_jaccard and T > 1) else None
+        is_core_exit = self.loop_cfg.mixer_source == "core_exit"
         prev_mixer_taps: Dict[int, torch.Tensor] = {}
 
         with torch.no_grad():
@@ -635,7 +639,7 @@ class LoopedQwen4Exp(nn.Module):
             self._set_coda_lora_state(False)
             h = anchor_h.detach()
             for lid in range(self.loop_cfg.core_start, self.loop_cfg.core_end):
-                if lid in mixer_set and T > 1:
+                if not is_core_exit and lid in mixer_set and T > 1:
                     prev_mixer_taps[lid] = h.detach()
                 h = self._run_single_layer(
                     self.text_model.layers[lid],
@@ -722,8 +726,8 @@ class LoopedQwen4Exp(nn.Module):
             h_cur = x_p
             for lid in range(self.loop_cfg.core_start, self.loop_cfg.core_end):
                 if lid in mixer_set:
-                    m_prev = prev_mixer_taps[lid]
-                    if p < T - 1:
+                    m_prev = s_prev if is_core_exit else prev_mixer_taps[lid]
+                    if not is_core_exit and p < T - 1:
                         # Store pre-layer state of pass `p` for pass `p + 1`'s mixer
                         next_mixer_taps[lid] = h_cur
                     mix_mod = self.cross_pass_mixers[str(lid)]
@@ -780,6 +784,7 @@ class LoopedQwen4Exp(nn.Module):
                 omega,
                 hc_count=self.loop_cfg.hc_count,
                 rms_match_streams=self.loop_cfg.loop_cd_rms_match,
+                rms_mode=self.loop_cfg.loop_cd_rms_mode,
             )
 
         # --- Coda `core_end .. num_hidden_layers - 1` (`coda_lora` ON iff `not zero_gates`) ---
@@ -997,15 +1002,24 @@ class LoopedQwen4Exp(nn.Module):
         return ckpt_path
 
     def load_loop_checkpoint(self, path: str | Path, *, verify_sha256: bool = True) -> dict:
-        ckpt_path = Path(path)
-        meta_path = ckpt_path.with_suffix(".json")
-        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        ckpt_path, meta_path = resolve_checkpoint_spec(path)
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
         if verify_sha256 and "sha256" in meta:
             actual = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
             if actual != meta["sha256"]:
                 raise ValueError(f"Checkpoint SHA-256 mismatch on {ckpt_path}: expected {meta['sha256']}, got {actual}")
 
         loaded = st_torch.load_file(str(ckpt_path), device="cpu")
+        if is_alesha_v3_state_dict(loaded):
+            loaded, bridges = convert_alesha_v3_state_dict(
+                loaded,
+                core_start=self.loop_cfg.core_start,
+                core_end=self.loop_cfg.core_end,
+                hc_count=self.loop_cfg.hc_count,
+                hidden_size=self.loop_cfg.hidden_size,
+            )
+            self.dflash_bridges = bridges
+
         param_map: Dict[str, nn.Parameter] = {
             self._canonical_loop_key(name): param for name, param in self.trainable_named_parameters()
         }
@@ -1024,3 +1038,237 @@ class LoopedQwen4Exp(nn.Module):
         for mod in self._core_loras + self._coda_loras:
             mod._eval_b_is_zero = None
         return meta
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        base_causal_lm: nn.Module,
+        ckpt_spec: str | Path,
+        *,
+        verify_sha256: bool = True,
+        **cfg_overrides,
+    ) -> "LoopedQwen4Exp":
+        """Build `LoopedQwen4Exp` with the exact `LoopNextConfig` of `ckpt_spec` (supports both
+        `looped-qwen4-exp-v1` and `alesha-pro/Looped-Qwen3.8-Flash-Next` v3 checkpoints, local or HF Hub).
+        """
+        ckpt_path, meta_path = resolve_checkpoint_spec(ckpt_spec)
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
+        raw_tensors = st_torch.load_file(str(ckpt_path), device="cpu")
+        text_model = (
+            base_causal_lm.model.language_model
+            if hasattr(base_causal_lm.model, "language_model")
+            else base_causal_lm.model
+        )
+        tcfg = text_model.config
+        lcfg = infer_loop_config_from_ckpt(
+            meta,
+            raw_tensors,
+            default_hc_count=int(tcfg.hc_count),
+            default_hidden_size=int(tcfg.hidden_size),
+            **cfg_overrides,
+        )
+        model = cls(base_causal_lm, lcfg)
+        model.load_loop_checkpoint(ckpt_path, verify_sha256=verify_sha256)
+        return model
+
+
+def resolve_checkpoint_spec(ckpt_spec: str | Path) -> Tuple[Path, Optional[Path]]:
+    """Resolve a local `.safetensors` path, directory, or HuggingFace Hub spec (`org/repo` or `org/repo:file`)."""
+    raw = str(ckpt_spec).strip()
+    cand = Path(raw).expanduser()
+    if cand.is_file():
+        mp = cand.with_suffix(".json")
+        return cand.resolve(), (mp.resolve() if mp.is_file() else None)
+    if cand.is_dir():
+        pref = cand / "ckpt_final.safetensors"
+        if pref.is_file():
+            mp = pref.with_suffix(".json")
+            return pref.resolve(), (mp.resolve() if mp.is_file() else None)
+        sfs = sorted(cand.glob("*.safetensors"))
+        if len(sfs) == 1:
+            mp = sfs[0].with_suffix(".json")
+            return sfs[0].resolve(), (mp.resolve() if mp.is_file() else None)
+
+    repo_id: Optional[str] = None
+    ckpt_rel: Optional[str] = None
+    if ":" in raw and not cand.exists():
+        repo_id, ckpt_rel = raw.split(":", 1)
+    elif "/" in raw and not raw.endswith(".safetensors") and not cand.exists() and len(raw.split("/")) == 2:
+        repo_id, ckpt_rel = raw, "ckpt_final.safetensors"
+
+    if repo_id and ckpt_rel:
+        from huggingface_hub import hf_hub_download
+
+        local_ckpt = Path(hf_hub_download(repo_id=repo_id, filename=ckpt_rel))
+        meta_path: Optional[Path] = None
+        if ckpt_rel.endswith(".safetensors"):
+            meta_rel = ckpt_rel[: -len(".safetensors")] + ".json"
+            try:
+                meta_path = Path(hf_hub_download(repo_id=repo_id, filename=meta_rel))
+            except Exception:
+                sibling = local_ckpt.with_suffix(".json")
+                meta_path = sibling if sibling.is_file() else None
+        return local_ckpt, meta_path
+
+    mp = cand.with_suffix(".json")
+    return cand, (mp if mp.is_file() else None)
+
+
+def is_alesha_v3_state_dict(tensors: Dict[str, torch.Tensor]) -> bool:
+    """Detect `alesha-pro/Looped-Qwen3.8-Flash-Next` (`version: 3`) safetensor key layout."""
+    return any(k.startswith("core_steps.") or k.startswith("coda.") for k in tensors)
+
+
+def infer_loop_config_from_ckpt(
+    meta: dict,
+    tensors: Dict[str, torch.Tensor],
+    *,
+    default_hc_count: int = 4,
+    default_hidden_size: int = 2560,
+    **overrides,
+) -> LoopNextConfig:
+    """Construct `LoopNextConfig` from `.json` metadata or directly from safetensor shapes when `.json` is absent."""
+    eff_meta = dict(meta or {})
+    if is_alesha_v3_state_dict(tensors) and "loop_config" not in eff_meta:
+        eff_meta.setdefault("version", 3)
+        eff_meta.setdefault("mode", "gated_workspace")
+        core_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("core_steps.")]
+        coda_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("coda.")]
+        cs = int(overrides.get("core_start", eff_meta.get("core_start", 16)))
+        ce = int(overrides.get("core_end", eff_meta.get("core_end", cs + (max(core_ids) + 1 if core_ids else 16))))
+        eff_meta.setdefault("core_start", cs)
+        eff_meta.setdefault("core_end", ce)
+        eff_meta.setdefault("coda_lora_layers", max(coda_ids) + 1 if coda_ids else 0)
+        if "workspace_entry.entry_a" in tensors:
+            eff_meta.setdefault("entry_rank", int(tensors["workspace_entry.entry_a"].shape[0]))
+        if "core_steps.0.mixer.mix_a" in tensors:
+            eff_meta.setdefault("mixer_rank", int(tensors["core_steps.0.mixer.mix_a"].shape[0]))
+        if "workspace_entry.g_state_pass" in tensors:
+            eff_meta.setdefault("max_passes", int(tensors["workspace_entry.g_state_pass"].shape[0]) + 1)
+        core_lora_a = next(
+            (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
+            None,
+        )
+        if core_lora_a is not None:
+            eff_meta.setdefault("lora_rank", int(core_lora_a.shape[0]))
+        coda_lora_a = next(
+            (v for k, v in tensors.items() if k.startswith("coda.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
+            None,
+        )
+        eff_meta.setdefault("coda_lora_rank", int(coda_lora_a.shape[0]) if coda_lora_a is not None else 0)
+        core_gate_a = next(
+            (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".mlp.gate.lora_a")),
+            None,
+        )
+        coda_gate_a = next(
+            (v for k, v in tensors.items() if k.startswith("coda.") and k.endswith(".mlp.gate.lora_a")),
+            None,
+        )
+        if core_gate_a is not None:
+            eff_meta.setdefault("router_lora_rank", int(core_gate_a.shape[0]))
+            eff_meta.setdefault("lora_moe_router", True)
+        if coda_gate_a is not None:
+            eff_meta.setdefault("coda_router_lora_rank", int(coda_gate_a.shape[0]))
+        elif core_gate_a is not None:
+            eff_meta.setdefault("coda_router_lora_rank", 0)
+    if "workspace_entry.norm_s.weight" in tensors:
+        nsw = tensors["workspace_entry.norm_s.weight"]
+        if nsw.ndim == 2:
+            eff_meta.setdefault("hc_count", int(nsw.shape[0]))
+            eff_meta.setdefault("hidden_size", int(nsw.shape[1]))
+        elif nsw.ndim == 1:
+            hc_guess = int(eff_meta.get("hc_count", default_hc_count))
+            eff_meta.setdefault("hc_count", hc_guess)
+            if hc_guess > 0 and nsw.numel() % hc_guess == 0:
+                eff_meta.setdefault("hidden_size", int(nsw.numel() // hc_guess))
+    eff_meta.setdefault("hc_count", int(default_hc_count))
+    eff_meta.setdefault("hidden_size", int(default_hidden_size))
+    return LoopNextConfig.from_dict(eff_meta, **overrides)
+
+
+def convert_alesha_v3_state_dict(
+    raw_tensors: Dict[str, torch.Tensor],
+    *,
+    core_start: int = 16,
+    core_end: int = 32,
+    hc_count: int = 4,
+    hidden_size: int = 2560,
+    router_proj_subkey: str = "mlp.gate.lora_proj",
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    """Convert `alesha-pro` `version: 3` safetensor keys & 1.0-centered RMSNorm weights into canonical
+    `LoopedQwen4Exp` state_dict keys, returning `(canonical_tensors, dflash_bridge_tensors)`.
+    """
+    out: Dict[str, torch.Tensor] = {}
+    bridges: Dict[str, torch.Tensor] = {}
+    hc = int(hc_count)
+    hd = int(hidden_size)
+
+    for k, t in raw_tensors.items():
+        if k.startswith("dflash_bridges."):
+            bridges[k] = t.detach().cpu().contiguous()
+            continue
+
+        if k in ("workspace_entry.entry_a", "workspace_entry.entry_b"):
+            out[k] = t.float().contiguous()
+            continue
+
+        if k in ("workspace_entry.norm_a.weight", "workspace_entry.norm_s.weight"):
+            out[k] = (t.float().reshape(hc, hd) - 1.0).contiguous()
+            continue
+
+        if k in ("workspace_entry.g_state_base", "workspace_entry.g_mix_base"):
+            out[k] = t.float().reshape(hc, hd).contiguous()
+            continue
+
+        if k in (
+            "workspace_entry.g_state_pass",
+            "workspace_entry.g_state_rem",
+            "workspace_entry.g_mix_pass",
+            "workspace_entry.g_mix_rem",
+        ):
+            out[k] = t.float().reshape(-1, hc, hd).contiguous()
+            continue
+
+        if k.startswith("core_steps."):
+            parts = k.split(".")
+            step_idx = int(parts[1])
+            lid = int(core_start) + step_idx
+            kind = parts[2]
+            rest = ".".join(parts[3:])
+            if kind == "mixer":
+                pfx = f"cross_pass_mixers.{lid}."
+                if rest == "norm.weight":
+                    out[pfx + rest] = (t.float().reshape(hc, hd) - 1.0).contiguous()
+                elif rest in ("mix_a", "mix_b"):
+                    out[pfx + rest] = t.float().contiguous()
+                elif rest in ("gamma", "delta_kappa"):
+                    out[pfx + rest] = t.float().reshape(hc, hd).contiguous()
+                elif rest in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+                    out[pfx + rest] = t.float().reshape(-1, hc, hd).contiguous()
+                else:
+                    out[pfx + rest] = t
+            elif kind == "layer":
+                if rest.startswith("mlp.gate."):
+                    leaf = rest[len("mlp.gate.") :]
+                    out[f"layers.{lid}.{router_proj_subkey}.{leaf}"] = t.float().contiguous()
+                else:
+                    out[f"layers.{lid}.{rest}"] = t.float().contiguous()
+            else:
+                out[k] = t
+            continue
+
+        if k.startswith("coda."):
+            parts = k.split(".")
+            coda_idx = int(parts[1])
+            lid = int(core_end) + coda_idx
+            rest = ".".join(parts[2:])
+            if rest.startswith("mlp.gate."):
+                leaf = rest[len("mlp.gate.") :]
+                out[f"layers.{lid}.{router_proj_subkey}.{leaf}"] = t.float().contiguous()
+            else:
+                out[f"layers.{lid}.{rest}"] = t.float().contiguous()
+            continue
+
+        out[k] = t
+
+    return out, bridges

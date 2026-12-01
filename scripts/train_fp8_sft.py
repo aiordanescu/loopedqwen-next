@@ -108,8 +108,16 @@ def collate_packed_anchor_bin(
     device: torch.device,
     *,
     per_doc_ce: bool = True,
+    ce_doc_norm: str = "",
 ) -> Dict[str, torch.Tensor]:
-    """Assemble `[1, pack_len, 4 * D]` BF16 anchor + next-token labels + per-doc CE weights + `cu_seqlens` + `doc_ids`."""
+    """Assemble `[1, pack_len, 4 * D]` BF16 anchor + next-token labels + per-doc CE weights + `cu_seqlens` + `doc_ids`.
+
+    `ce_doc_norm`:
+      - `"sqrt"`: weight each supervised token by `1 / sqrt(n_sup)` (total doc weight `sqrt(n_sup)` — balances
+        concise `direct` vs long `xhigh` traces without `40x` short-snippet gradient amplification).
+      - `"inv"` (or `""` with `per_doc_ce=True`): `1 / n_sup` (equal weight per document).
+      - `"none"` (or `""` with `per_doc_ce=False`): `1.0` (equal weight per token).
+    """
     anchor_buf = torch.zeros((1, pack_len, stream_dim), dtype=torch.bfloat16, device=device)
     labels_buf = torch.full((1, pack_len), -100, dtype=torch.long, device=device)
     ce_weights_buf = torch.zeros((1, pack_len), dtype=torch.float32, device=device)
@@ -137,7 +145,13 @@ def collate_packed_anchor_bin(
             valid_doc = tgt_dev != -100
             n_sup = int(valid_doc.sum().item())
             if n_sup > 0:
-                w_tok = (1.0 / float(n_sup)) if per_doc_ce else 1.0
+                mode = ce_doc_norm or ("inv" if per_doc_ce else "none")
+                if mode == "sqrt":
+                    w_tok = 1.0 / math.sqrt(float(n_sup))
+                elif mode == "inv":
+                    w_tok = 1.0 / float(n_sup)
+                else:
+                    w_tok = 1.0
                 ce_weights_buf[0, cursor : cursor + L - 1] = valid_doc.float() * w_tok
 
         if "think_mask" in tensors and L > 1:

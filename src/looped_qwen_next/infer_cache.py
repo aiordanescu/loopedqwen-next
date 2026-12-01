@@ -600,7 +600,8 @@ def forward_from_anchor_pipeline(
 
     mixer_dev = _module_device(tm.hyper_connection_mixer)
 
-    # Pass 0 + optional stock T=1 teacher (detached)
+        # Pass 0 + optional stock T=1 teacher (detached)
+    is_core_exit = lcfg.mixer_source == "core_exit"
     prev_mixer_taps: Dict[int, torch.Tensor] = {}
     with torch.no_grad():
         loop_model._set_core_lora_state(False)
@@ -609,7 +610,7 @@ def forward_from_anchor_pipeline(
         for lid in range(lcfg.core_start, lcfg.core_end):
             ldev = layer_devs[lid]
             h = h.to(ldev)
-            if lid in mixer_set and T > 1:
+            if not is_core_exit and lid in mixer_set and T > 1:
                 prev_mixer_taps[lid] = h.detach()
             h = loop_model._run_single_layer(
                 tm.layers[lid],
@@ -668,8 +669,8 @@ def forward_from_anchor_pipeline(
             if h_cur.device != ldev:
                 h_cur = h_cur.to(ldev)
             if lid in mixer_set:
-                mp = prev_mixer_taps[lid].to(ldev)
-                if p < T - 1:
+                mp = s_prev.to(ldev) if is_core_exit else prev_mixer_taps[lid].to(ldev)
+                if not is_core_exit and p < T - 1:
                     next_taps[lid] = h_cur
                 mix_mod = loop_model.cross_pass_mixers[str(lid)]
                 if use_ckpt:
@@ -878,10 +879,11 @@ class BatchedLoopedKVGenerator:
         # 3. Pass 0 (`core_lora` OFF, `coda_lora` OFF)
         self.model._set_core_lora_state(False)
         self.model._set_coda_lora_state(False)
+        is_core_exit = lcfg.mixer_source == "core_exit"
         prev_mixer_taps: Dict[int, torch.Tensor] = {}
         h = anchor_h
         for lid in range(lcfg.core_start, lcfg.core_end):
-            if lid in mixer_set and T > 1:
+            if not is_core_exit and lid in mixer_set and T > 1:
                 prev_mixer_taps[lid] = h
             h = self._run_cached_layer(lid, h, pos_by_dev, base_cache, conv_mask=conv_mask, pad_lens=pad_lens)
         s_0 = h
@@ -920,11 +922,12 @@ class BatchedLoopedKVGenerator:
                     mix_mod = self.model.cross_pass_mixers[str(lid)]
                     mdev = _module_device(mix_mod)
                     h_m = h_cur.to(mdev)
-                    if p < T - 1:
+                    m_in = s_prev.to(mdev) if is_core_exit else prev_mixer_taps[lid].to(mdev)
+                    if not is_core_exit and p < T - 1:
                         next_mixer_taps[lid] = h_m
                     h_cur = mix_mod(
                         h_m,
-                        prev_mixer_taps[lid].to(mdev),
+                        m_in,
                         p_eff,
                         r_eff,
                         zero_gates=zero_gates,
@@ -950,6 +953,7 @@ class BatchedLoopedKVGenerator:
                 omega,
                 hc_count=lcfg.hc_count,
                 rms_match_streams=lcfg.loop_cd_rms_match,
+                rms_mode=lcfg.loop_cd_rms_mode,
             )
 
         # 6. Coda `core_end .. num_layers - 1`

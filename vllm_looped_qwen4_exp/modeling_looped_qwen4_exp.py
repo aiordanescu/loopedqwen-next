@@ -28,6 +28,7 @@ from .layers import (
     PreFoldedFourStreamEntry,
     PreFoldedGroupedCrossPassMixer,
     SlicedLoRALinear,
+    SlicedTopKRouter,
     fold_lora_pair_tp,
     rms_match_fp32,
 )
@@ -45,34 +46,184 @@ class VllmLoopNextRuntimeConfig:
     entry_rank: int = 128
     mixer_rank: int = 128
     mixer_layers: Tuple[int, ...] = (19, 23, 27, 31)
+    mixer_source: str = "layer_tap"  # "layer_tap" | "core_exit"
+    s_hat_mode: str = "rms_match"  # "rms_match" | "mul_ref_rms"
     lora_rank: int = 16
     lora_alpha: float = 32.0
     coda_lora_rank: int = 16
     coda_lora_layers: int = 16
+    gate_lora_rank: int = 0
+    coda_gate_lora_rank: int = 0
     per_pass_conditioning: bool = True
     fp32_lora_eval: bool = False
     loop_cd_omega: float = 0.15
     loop_cd_ref: str = "first"
     loop_cd_rms_match: bool = True
+    loop_cd_rms_mode: str = "per_stream"  # "per_stream" | "global"
 
     @property
     def max_trained_slot(self) -> int:
         return max(0, self.max_trained_passes - 2)
 
 
+def resolve_vllm_ckpt_spec(ckpt_spec: Optional[str]) -> Tuple[Optional[str], Optional[Path]]:
+    """Resolve local file/dir or HuggingFace Hub spec (`org/repo:file.safetensors` or `org/repo`)."""
+    raw = (ckpt_spec or "").strip()
+    if not raw or raw.lower() in ("none", "zero", "off", "false", "0"):
+        return None, None
+    cand = Path(raw).expanduser()
+    if cand.is_file():
+        mp = cand.with_suffix(".json")
+        return str(cand.resolve()), (mp.resolve() if mp.is_file() else None)
+    if cand.is_dir():
+        pref = cand / "ckpt_final.safetensors"
+        if pref.is_file():
+            mp = pref.with_suffix(".json")
+            return str(pref.resolve()), (mp.resolve() if mp.is_file() else None)
+        sfs = sorted(cand.glob("*.safetensors"))
+        if len(sfs) == 1:
+            mp = sfs[0].with_suffix(".json")
+            return str(sfs[0].resolve()), (mp.resolve() if mp.is_file() else None)
+
+    repo_id: Optional[str] = None
+    ckpt_rel: Optional[str] = None
+    if ":" in raw and not cand.exists():
+        repo_id, ckpt_rel = raw.split(":", 1)
+    elif "/" in raw and not raw.endswith(".safetensors") and not cand.exists() and len(raw.split("/")) == 2:
+        repo_id, ckpt_rel = raw, "ckpt_final.safetensors"
+
+    if repo_id and ckpt_rel:
+        from huggingface_hub import hf_hub_download
+
+        local_ckpt = Path(hf_hub_download(repo_id=repo_id, filename=ckpt_rel))
+        meta_path: Optional[Path] = None
+        if ckpt_rel.endswith(".safetensors"):
+            meta_rel = ckpt_rel[: -len(".safetensors")] + ".json"
+            try:
+                meta_path = Path(hf_hub_download(repo_id=repo_id, filename=meta_rel))
+            except Exception:
+                sib = local_ckpt.with_suffix(".json")
+                meta_path = sib if sib.is_file() else None
+        return str(local_ckpt), meta_path
+
+    mp = cand.with_suffix(".json")
+    return raw, (mp if mp.is_file() else None)
+
+
+def _normalize_vllm_ckpt_tensors(
+    raw_tensors: Dict[str, torch.Tensor], rcfg: VllmLoopNextRuntimeConfig
+) -> Dict[str, torch.Tensor]:
+    """Accept both `looped-qwen4-exp-v1` and `alesha-pro` `version: 3` (`core_steps.*` / `coda.*`) state dicts."""
+    if not any(k.startswith("core_steps.") or k.startswith("coda.") for k in raw_tensors):
+        return raw_tensors
+
+    out: Dict[str, torch.Tensor] = {}
+    hc = int(rcfg.hc_count)
+    hd = int(rcfg.hidden_size)
+    cs = int(rcfg.core_start)
+    ce = int(rcfg.core_end)
+
+    for k, t in raw_tensors.items():
+        if k.startswith("dflash_bridges."):
+            continue
+        if k in ("workspace_entry.entry_a", "workspace_entry.entry_b"):
+            out[k] = t.float().contiguous()
+        elif k in ("workspace_entry.norm_a.weight", "workspace_entry.norm_s.weight"):
+            out[k] = (t.float().reshape(hc, hd) - 1.0).contiguous()
+        elif k in ("workspace_entry.g_state_base", "workspace_entry.g_mix_base"):
+            out[k] = t.float().reshape(hc, hd).contiguous()
+        elif k in (
+            "workspace_entry.g_state_pass",
+            "workspace_entry.g_state_rem",
+            "workspace_entry.g_mix_pass",
+            "workspace_entry.g_mix_rem",
+        ):
+            out[k] = t.float().reshape(-1, hc, hd).contiguous()
+        elif k.startswith("core_steps."):
+            parts = k.split(".")
+            lid = cs + int(parts[1])
+            kind = parts[2]
+            rest = ".".join(parts[3:])
+            if kind == "mixer":
+                pfx = f"cross_pass_mixers.{lid}."
+                if rest == "norm.weight":
+                    out[pfx + rest] = (t.float().reshape(hc, hd) - 1.0).contiguous()
+                elif rest in ("mix_a", "mix_b"):
+                    out[pfx + rest] = t.float().contiguous()
+                elif rest in ("gamma", "delta_kappa"):
+                    out[pfx + rest] = t.float().reshape(hc, hd).contiguous()
+                elif rest in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+                    out[pfx + rest] = t.float().reshape(-1, hc, hd).contiguous()
+                else:
+                    out[pfx + rest] = t
+            elif kind == "layer":
+                if rest.startswith("mlp.gate."):
+                    leaf = rest[len("mlp.gate.") :]
+                    out[f"layers.{lid}.mlp.gate.lora_proj.{leaf}"] = t.float().contiguous()
+                else:
+                    out[f"layers.{lid}.{rest}"] = t.float().contiguous()
+        elif k.startswith("coda."):
+            parts = k.split(".")
+            lid = ce + int(parts[1])
+            rest = ".".join(parts[2:])
+            if rest.startswith("mlp.gate."):
+                leaf = rest[len("mlp.gate.") :]
+                out[f"layers.{lid}.mlp.gate.lora_proj.{leaf}"] = t.float().contiguous()
+            else:
+                out[f"layers.{lid}.{rest}"] = t.float().contiguous()
+        else:
+            out[k] = t
+    return out
+
+
 def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
     text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
-    raw = getattr(hf_cfg, "looped_qwen_next", None) or getattr(text_cfg, "looped_qwen_next", None) or {}
+    raw = (
+        getattr(hf_cfg, "looped_qwen_next", None)
+        or getattr(text_cfg, "looped_qwen_next", None)
+        or getattr(hf_cfg, "looped_qwen", None)
+        or getattr(text_cfg, "looped_qwen", None)
+        or {}
+    )
     if not isinstance(raw, dict):
         raw = dict(raw)
 
-    ckpt_path = os.environ.get("VLLM_LOOPED_CKPT") or raw.get("ckpt_path")
+    raw_ckpt = os.environ.get("VLLM_LOOPED_CKPT") or raw.get("ckpt_path")
+    ckpt_path, meta_path = resolve_vllm_ckpt_spec(raw_ckpt)
     meta: dict = {}
-    if ckpt_path:
-        mp = Path(ckpt_path).with_suffix(".json")
-        if mp.exists():
-            meta = json.loads(mp.read_text())
-    lc = dict(meta.get("loop_config", meta))
+    if meta_path and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    has_nested = "loop_config" in meta
+    lc = dict(meta["loop_config"] if has_nested else meta)
+
+    is_v3_flat = (not has_nested) and bool(
+        lc.get("version") == 3
+        or "lora_moe_router" in lc
+        or "router_lora_rank" in lc
+        or (lc.get("mode") == "gated_workspace" and "mixer_layers" not in lc)
+    )
+    if is_v3_flat:
+        cs_v3 = int(lc.get("core_start", 16))
+        ce_v3 = int(lc.get("core_end", 32))
+        lc.setdefault("mixer_layers", tuple(range(cs_v3, ce_v3)))
+        lc.setdefault("mixer_source", "core_exit")
+        lc.setdefault("s_hat_mode", "mul_ref_rms")
+        lc.setdefault("loop_cd_rms_mode", "global")
+        lc.setdefault("loop_cd_ref", str(lc.get("loop_cd_ref", "prev")))
+        lc.setdefault("loop_cd_omega", float(lc.get("loop_cd_omega", 0.0)))
+        lc.setdefault("coda_lora_layers", int(lc.get("coda_lora_layers", 8)))
+        lc.setdefault("coda_lora_rank", int(lc.get("coda_lora_rank", lc.get("lora_rank", 16))))
+        lc.setdefault("entry_rank", int(lc.get("entry_rank", lc.get("mixer_rank", 128))))
+        if lc.get("lora_moe_router") or lc.get("router_lora_rank", 0):
+            rg = int(lc.get("router_lora_rank") or lc.get("lora_rank", 16))
+            lc.setdefault("gate_lora_rank", rg)
+            lc.setdefault("coda_gate_lora_rank", int(lc.get("coda_router_lora_rank", rg)))
+        if "max_trained_passes" not in lc:
+            raw_tmax = meta.get("T_max", lc.get("T_max", lc.get("t_max")))
+            lc["max_trained_passes"] = (
+                int(raw_tmax) if raw_tmax is not None else (int(lc.get("max_passes", 8)) + 1)
+            )
+
     lc.update({k: v for k, v in raw.items() if k != "ckpt_path"})
 
     env_t = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
@@ -102,15 +253,20 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         entry_rank=int(lc.get("entry_rank", 128)),
         mixer_rank=int(lc.get("mixer_rank", 128)),
         mixer_layers=mixer_layers,
+        mixer_source=str(lc.get("mixer_source", "layer_tap")),
+        s_hat_mode=str(lc.get("s_hat_mode", "rms_match")),
         lora_rank=int(lc.get("lora_rank", 16)),
         lora_alpha=float(lc.get("lora_alpha", 32.0)),
         coda_lora_rank=int(lc.get("coda_lora_rank", 16)),
         coda_lora_layers=int(lc.get("coda_lora_layers", 16)),
+        gate_lora_rank=int(lc.get("gate_lora_rank", 0)),
+        coda_gate_lora_rank=int(lc.get("coda_gate_lora_rank", 0)),
         per_pass_conditioning=bool(lc.get("per_pass_conditioning", True)),
         fp32_lora_eval=bool(lc.get("fp32_lora_eval", False)),
         loop_cd_omega=cd_omega,
         loop_cd_ref=cd_ref,
         loop_cd_rms_match=bool(lc.get("loop_cd_rms_match", True)),
+        loop_cd_rms_mode=str(lc.get("loop_cd_rms_mode", "per_stream")),
     )
 
 
@@ -303,6 +459,41 @@ def attach_or_update_qwen4_layer_loras(
     if pd is not None:
         _install(sh, "down_proj", [(0, rcfg.hidden_size, pd[0], pd[1])], row_allreduce=is_row_tp)
 
+    # 3. MoE Router LoRA (`mlp.gate.lora_proj` in v1 or `mlp.gate` in v3; replicated across TP)
+    pr = _fold("mlp.gate.lora_proj", "none")
+    if pr is None:
+        pr = _fold("mlp.gate", "none")
+    if pr is not None and hasattr(layer.mlp, "gate"):
+        n_exp = int(text_cfg.num_experts)
+        r_slices = [(0, n_exp, pr[0], pr[1])]
+        cur_gate = layer.mlp.gate
+        if isinstance(cur_gate, SlicedTopKRouter):
+            cur_gate.lora_linear.update_slices_(r_slices)
+            attached += 1
+        elif hasattr(cur_gate, "top_k") and hasattr(cur_gate, "norm_topk_prob"):
+            lin = nn.Linear(
+                int(cur_gate.hidden_dim),
+                int(cur_gate.num_experts),
+                bias=False,
+                device=cur_gate.weight.device,
+                dtype=cur_gate.weight.dtype,
+            )
+            lin.weight = cur_gate.weight
+            layer.mlp.gate = SlicedTopKRouter(
+                cur_gate,
+                SlicedLoRALinear(lin, r_slices, fp32_eval=rcfg.fp32_lora_eval),
+            )
+            attached += 1
+        else:
+            _install(layer.mlp, "gate", r_slices)
+            exp = getattr(layer.mlp, "experts", None)
+            if exp is not None and hasattr(exp, "gate"):
+                exp.gate = layer.mlp.gate
+                if hasattr(exp, "_fse_fuse_gate"):
+                    exp._fse_fuse_gate = False
+                if hasattr(exp, "_combined_gate_weight"):
+                    exp._combined_gate_weight = None
+
     return attached
 
 
@@ -342,7 +533,12 @@ class LoopedQwen4ExpController(nn.Module):
         n_extra = len(self.extra_pass_layers)
         self.entries = nn.ModuleList(
             [
-                PreFoldedFourStreamEntry(rcfg.hc_count, rcfg.hidden_size, rcfg.entry_rank).to(device)
+                PreFoldedFourStreamEntry(
+                    rcfg.hc_count,
+                    rcfg.hidden_size,
+                    rcfg.entry_rank,
+                    s_hat_mode=rcfg.s_hat_mode,
+                ).to(device)
                 for _ in range(n_extra)
             ]
         )
@@ -380,11 +576,12 @@ class LoopedQwen4ExpController(nn.Module):
         if cd_omega is not None:
             self.rcfg.loop_cd_omega = float(cd_omega)
 
-        tensors = (
-            st_torch.load_file(str(ckpt_or_tensors), device="cpu")
-            if isinstance(ckpt_or_tensors, (str, Path))
-            else ckpt_or_tensors
-        )
+        if isinstance(ckpt_or_tensors, (str, Path)):
+            resolved_p, _ = resolve_vllm_ckpt_spec(str(ckpt_or_tensors))
+            raw_tensors = st_torch.load_file(str(resolved_p or ckpt_or_tensors), device="cpu")
+        else:
+            raw_tensors = ckpt_or_tensors
+        tensors = _normalize_vllm_ckpt_tensors(raw_tensors, self.rcfg)
         T = self.rcfg.num_passes
         total_attached = 0
 
@@ -424,7 +621,7 @@ class LoopedQwen4ExpController(nn.Module):
                 )
 
         coda_end = min(len(self.base_layers), self.rcfg.core_end + self.rcfg.coda_lora_layers)
-        if T > 1 and self.rcfg.coda_lora_rank > 0:
+        if T > 1 and (self.rcfg.coda_lora_rank > 0 or self.rcfg.coda_gate_lora_rank > 0):
             for lid in range(self.rcfg.core_end, coda_end):
                 total_attached += attach_or_update_qwen4_layer_loras(
                     self.base_layers[lid],
@@ -452,6 +649,7 @@ class LoopedQwen4ExpController(nn.Module):
         T = self.rcfg.num_passes
         n_layers = len(self.base_layers)
         mixer_set = set(self.rcfg.mixer_layers)
+        is_core_exit = self.rcfg.mixer_source == "core_exit"
 
         # Prelude `0 .. core_start - 1`
         for lid in range(self.rcfg.core_start):
@@ -462,7 +660,7 @@ class LoopedQwen4ExpController(nn.Module):
 
         # Core Pass 0 (`core_start .. core_end - 1`, unmodified base layers!)
         for lid in range(self.rcfg.core_start, self.rcfg.core_end):
-            if T > 1 and lid in mixer_set:
+            if not is_core_exit and T > 1 and lid in mixer_set:
                 prev_taps[lid] = stream_h
             stream_h = layer_runner(self.base_layers[lid], stream_h, lid)
 
@@ -487,9 +685,10 @@ class LoopedQwen4ExpController(nn.Module):
             for offset in range(self.rcfg.core_end - self.rcfg.core_start):
                 lid = self.rcfg.core_start + offset
                 if lid in mixer_set:
-                    if p < T - 1:
+                    m_in = s_prev if is_core_exit else prev_taps[lid]
+                    if not is_core_exit and p < T - 1:
                         next_taps[lid] = h_cur
-                    h_cur = self.mixers[p_idx][str(lid)](h_cur, prev_taps[lid])
+                    h_cur = self.mixers[p_idx][str(lid)](h_cur, m_in)
                 h_cur = layer_runner(pass_layers[offset], h_cur, lid)
 
             prev_taps = next_taps
@@ -500,12 +699,20 @@ class LoopedQwen4ExpController(nn.Module):
         if apply_loop_cd and omega != 0.0 and T >= 2:
             ref_s = s_0 if self.rcfg.loop_cd_ref == "first" else s_penultimate
             orig_dt = coda_in.dtype
-            mf = coda_in.reshape(*coda_in.shape[:-1], self.rcfg.hc_count, self.rcfg.hidden_size).float()
-            rf = ref_s.reshape(*ref_s.shape[:-1], self.rcfg.hc_count, self.rcfg.hidden_size).float()
-            ext = mf + float(omega) * (mf - rf)
-            if self.rcfg.loop_cd_rms_match:
-                ext = rms_match_fp32(ext, mf)
-            coda_in = ext.flatten(-2).to(orig_dt)
+            if self.rcfg.loop_cd_rms_mode == "global":
+                mf_flat = coda_in.float()
+                rf_flat = ref_s.float()
+                ext_flat = mf_flat + float(omega) * (mf_flat - rf_flat)
+                if self.rcfg.loop_cd_rms_match:
+                    ext_flat = rms_match_fp32(ext_flat, mf_flat)
+                coda_in = ext_flat.to(orig_dt)
+            else:
+                mf = coda_in.reshape(*coda_in.shape[:-1], self.rcfg.hc_count, self.rcfg.hidden_size).float()
+                rf = ref_s.reshape(*ref_s.shape[:-1], self.rcfg.hc_count, self.rcfg.hidden_size).float()
+                ext = mf + float(omega) * (mf - rf)
+                if self.rcfg.loop_cd_rms_match:
+                    ext = rms_match_fp32(ext, mf)
+                coda_in = ext.flatten(-2).to(orig_dt)
 
         # Coda `core_end .. n_layers - 1`
         stream_h = coda_in

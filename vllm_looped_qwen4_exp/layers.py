@@ -59,12 +59,22 @@ class GroupedOnePlusRMSNorm(nn.Module):
 class PreFoldedFourStreamEntry(nn.Module):
     """Pre-folded 4-stream `WorkspaceEntry` for a fixed `(pass p, T)` slot — 100% CUDA-Graph safe."""
 
-    def __init__(self, hc_count: int, hidden_size: int, rank: int) -> None:
+    def __init__(
+        self,
+        hc_count: int,
+        hidden_size: int,
+        rank: int,
+        *,
+        s_hat_mode: str = "rms_match",
+    ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
         self.hidden_size = int(hidden_size)
         self.stream_dim = self.hc_count * self.hidden_size
         eff_rank = min(int(rank), self.stream_dim)
+        if s_hat_mode not in ("rms_match", "mul_ref_rms"):
+            raise ValueError(f"Unsupported s_hat_mode={s_hat_mode!r}")
+        self.s_hat_mode = str(s_hat_mode)
         self.norm_s = GroupedOnePlusRMSNorm(self.hc_count, self.hidden_size)
         self.norm_a = GroupedOnePlusRMSNorm(self.hc_count, self.hidden_size)
         self.register_buffer("entry_a_t", torch.zeros(2 * self.stream_dim, eff_rank, dtype=torch.float32))
@@ -105,7 +115,10 @@ class PreFoldedFourStreamEntry(nn.Module):
         sf = s_prev.reshape(*prefix, self.hc_count, self.hidden_size).float()
         ns = self.norm_s(sf)
         na = self.norm_a(af)
-        s_hat = rms_match_fp32(ns, af)
+        if self.s_hat_mode == "mul_ref_rms":
+            s_hat = ns * torch.sqrt(torch.mean(af * af, dim=-1, keepdim=True) + self.norm_s.eps)
+        else:
+            s_hat = rms_match_fp32(ns, af, eps=self.norm_s.eps)
         cat_flat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1)
         delta4 = ((cat_flat @ self.entry_a_t) @ self.entry_b_t).reshape_as(af)
         out4 = af + self.gs_tanh * (s_hat - af) + self.gm_eff * delta4
@@ -305,3 +318,22 @@ class SlicedLoRALinear(nn.Module):
             if name == "quant_method":
                 raise AttributeError(name)
             return getattr(self.base, name)
+
+
+class SlicedTopKRouter(nn.Module):
+    """Pre-folded LoRA wrapper around HuggingFace `Qwen4ExpTextTopKRouter` (`mlp.gate`)."""
+
+    def __init__(self, base_router: nn.Module, lora_linear: SlicedLoRALinear) -> None:
+        super().__init__()
+        self.base_router = base_router
+        self.lora_linear = lora_linear
+
+    def forward(self, hidden_states: torch.Tensor):
+        hidden_states = hidden_states.reshape(-1, self.base_router.hidden_dim)
+        router_logits = self.lora_linear(hidden_states)
+        router_probs = F.softmax(router_logits, dtype=torch.float32, dim=-1)
+        router_top_value, router_indices = torch.topk(router_probs, self.base_router.top_k, dim=-1)
+        if self.base_router.norm_topk_prob:
+            router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True)
+        router_scores = router_top_value.to(router_logits.dtype)
+        return router_logits, router_scores, router_indices

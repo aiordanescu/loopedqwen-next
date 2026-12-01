@@ -56,13 +56,17 @@ class LoopNextConfig:
     lora_alpha: float = 32.0
     coda_lora_rank: int = 16
     coda_lora_layers: int = 16
-    gate_lora_rank: int = 0  # Optional rank-8 LoRA on BF16 mlp.gate router
+    gate_lora_rank: int = 0  # Optional LoRA rank on Core BF16 mlp.gate router
+    coda_gate_lora_rank: int = 0  # Optional LoRA rank on Coda BF16 mlp.gate router (used in v3 checkpoints)
     per_pass_conditioning: bool = True
     fp32_lora_eval: bool = False
     grad_checkpoint: bool = True
+    s_hat_mode: str = "rms_match"  # "rms_match" (ours) | "mul_ref_rms" (alesha-pro v3)
+    mixer_source: str = "layer_tap"  # "layer_tap" (pre-layer tap) | "core_exit" (pass exit m_{p-1}, alesha-pro v3)
     loop_cd_omega: float = 0.15
     loop_cd_ref: str = "first"  # "first" (s_0) | "prev" (s_{T-2})
     loop_cd_rms_match: bool = True
+    loop_cd_rms_mode: str = "per_stream"  # "per_stream" ([..., 4, D]) | "global" ([..., 4*D], alesha-pro v3)
 
     def __post_init__(self) -> None:
         self.mixer_layers = tuple(int(x) for x in self.mixer_layers)
@@ -74,6 +78,12 @@ class LoopNextConfig:
             raise ValueError("max_passes must be >= 2")
         if self.loop_cd_ref not in ("prev", "first"):
             raise ValueError(f"loop_cd_ref must be 'prev' or 'first', got {self.loop_cd_ref!r}")
+        if self.s_hat_mode not in ("rms_match", "mul_ref_rms"):
+            raise ValueError(f"s_hat_mode must be 'rms_match' or 'mul_ref_rms', got {self.s_hat_mode!r}")
+        if self.mixer_source not in ("layer_tap", "core_exit"):
+            raise ValueError(f"mixer_source must be 'layer_tap' or 'core_exit', got {self.mixer_source!r}")
+        if self.loop_cd_rms_mode not in ("per_stream", "global"):
+            raise ValueError(f"loop_cd_rms_mode must be 'per_stream' or 'global', got {self.loop_cd_rms_mode!r}")
         for lid in self.mixer_layers:
             if not (self.core_start <= lid < self.core_end):
                 raise ValueError(f"mixer layer {lid} outside core [{self.core_start}, {self.core_end})")
@@ -108,7 +118,35 @@ class LoopNextConfig:
 
     @classmethod
     def from_dict(cls, raw: dict, **overrides) -> "LoopNextConfig":
-        d = dict(raw.get("loop_config", raw))
+        has_nested = isinstance(raw, dict) and "loop_config" in raw
+        d = dict(raw["loop_config"] if has_nested else (raw or {}))
+        is_v3_flat = (not has_nested) and bool(
+            d.get("version") == 3
+            or "lora_moe_router" in d
+            or "router_lora_rank" in d
+            or (d.get("mode") == "gated_workspace" and "mixer_layers" not in d)
+        )
+        if is_v3_flat:
+            cs = int(d.get("core_start", 16))
+            ce = int(d.get("core_end", 32))
+            d.setdefault("mixer_layers", tuple(range(cs, ce)))
+            d.setdefault("mixer_source", "core_exit")
+            d.setdefault("s_hat_mode", "mul_ref_rms")
+            d.setdefault("loop_cd_rms_mode", "global")
+            d.setdefault("loop_cd_ref", str(d.get("loop_cd_ref", "prev")))
+            d.setdefault("loop_cd_omega", float(d.get("loop_cd_omega", 0.0)))
+            d.setdefault("coda_lora_layers", int(d.get("coda_lora_layers", 8)))
+            d.setdefault("coda_lora_rank", int(d.get("coda_lora_rank", d.get("lora_rank", 16))))
+            d.setdefault("entry_rank", int(d.get("entry_rank", d.get("mixer_rank", 128))))
+            if d.get("lora_moe_router") or d.get("router_lora_rank", 0):
+                r_gate = int(d.get("router_lora_rank") or d.get("lora_rank", 16))
+                d.setdefault("gate_lora_rank", r_gate)
+                d.setdefault("coda_gate_lora_rank", int(d.get("coda_router_lora_rank", r_gate)))
+            if "max_trained_passes" not in d:
+                raw_tmax = raw.get("T_max", d.get("T_max", d.get("t_max")))
+                d["max_trained_passes"] = (
+                    int(raw_tmax) if raw_tmax is not None else (int(d.get("max_passes", 8)) + 1)
+                )
         d.update(overrides)
         if "mixer_layers" in d:
             d["mixer_layers"] = tuple(d["mixer_layers"])
@@ -147,6 +185,7 @@ class FourStreamWorkspaceEntry(nn.Module):
         rank: int = 128,
         max_extra_passes: int = 7,
         per_pass_conditioning: bool = True,
+        s_hat_mode: str = "rms_match",
     ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
@@ -156,6 +195,9 @@ class FourStreamWorkspaceEntry(nn.Module):
         self.rank = eff_rank
         self.max_extra_passes = int(max_extra_passes)
         self.per_pass = bool(per_pass_conditioning and self.max_extra_passes > 0)
+        if s_hat_mode not in ("rms_match", "mul_ref_rms"):
+            raise ValueError(f"Unsupported s_hat_mode={s_hat_mode!r}")
+        self.s_hat_mode = str(s_hat_mode)
 
         self.norm_s = GroupedRMSNorm(self.hc_count, self.hidden_size)
         self.norm_a = GroupedRMSNorm(self.hc_count, self.hidden_size)
@@ -237,7 +279,10 @@ class FourStreamWorkspaceEntry(nn.Module):
 
         sf = s_prev.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()
         ns = self.norm_s(sf)
-        s_hat = rms_match(ns, af)
+        if self.s_hat_mode == "mul_ref_rms":
+            s_hat = ns * torch.sqrt(torch.mean(af * af, dim=-1, keepdim=True) + self.norm_s.eps)
+        else:
+            s_hat = rms_match(ns, af, eps=self.norm_s.eps)
         cat_flat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1)
         delta = F.linear(F.linear(cat_flat, self.entry_a), self.entry_b).reshape_as(af)
         out = af + torch.tanh(gs) * (s_hat - af) + gm * delta
@@ -440,11 +485,19 @@ def apply_loop_cd_hidden(
     *,
     hc_count: int = 4,
     rms_match_streams: bool = True,
+    rms_mode: str = "per_stream",
 ) -> torch.Tensor:
-    """LoopCD-Hidden extrapolation right before Coda `L32`, RMS-matched per `(token, stream)`."""
+    """LoopCD-Hidden extrapolation right before Coda `L32` (`per_stream` or `global` RMS match)."""
     if float(omega) == 0.0:
         return final_stream
     orig_dtype = final_stream.dtype
+    if rms_mode == "global":
+        mf_flat = final_stream.float()
+        rf_flat = ref_stream.float()
+        extrap_flat = mf_flat + float(omega) * (mf_flat - rf_flat)
+        if rms_match_streams:
+            extrap_flat = rms_match(extrap_flat, mf_flat)
+        return extrap_flat.to(orig_dtype)
     hidden = final_stream.shape[-1] // hc_count
     mf = final_stream.reshape(*final_stream.shape[:-1], hc_count, hidden).float()
     rf = ref_stream.reshape(*ref_stream.shape[:-1], hc_count, hidden).float()

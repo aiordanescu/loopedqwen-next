@@ -75,7 +75,9 @@ See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/f
 * **Baseline-Matched `LCB v6 Medium Direct52` (`max_tokens=4,096, temperature=0.0` vs DeepInfra `Stock T=1` `29/52 = 55.77%`):**
   * **`SFT-v2.1 ckpt_0024` `t3` (`T=3, ω=0.0`):** **`32 / 52` (`61.54%`, `+5.77 pp` over `Stock T=1`)** — `+5` wins / only `-2` losses, `1,454.8` mean tokens (`-175.2` vs `T=1`), `0` subword glitches, `0` pre-code prose leaks (`152.9 tok/s` peak `B=52` 2-GPU decode).
   * **`SFT-v2 ckpt_0020` `t3` (`T=3, ω=0.0`):** **`31 / 52` (`59.62%`, `+3.85 pp` over `Stock T=1`)** with **`-53.5%` fewer completion tokens** (`757.5` vs `1,630.0`, median `367.0`) and **`4×` fewer cap hits** (`3` vs `12`).
-  * **Held-Out Multi-Depth Validation (`44` docs, `~282K` tok):** `NLL(T=3) = 0.60574 < NLL(T=2) = 0.60636 < NLL(anchor_only) = 0.62414 < NLL(Stock T=1) = 0.63266` (**`state_gain_t3 = +0.01841` nats/tok = `68.4%` true recurrent state share**, `10.3×` higher than unregularized Coda SFT).
+  * **Oracle Union (`Opt A` $\cup$ `SFT-v2` $\cup$ `SFT-v2.1` `t3`):** **`38 / 52` (`73.08%`, `+17.31 pp` over `Stock T=1`)**.
+* **Out-of-Domain `GPQA Diamond 30` Guard (`xhigh, max_tokens=20,480`):** **`26 / 30` (`86.67%`, `mcnemar_p = 1.0` vs `Stock T=1` `27/30 = 90.0%`)** with `0` GPQA training traces and zero early-`</think>` collapse (median `3,784` reasoning tokens).
+* **Held-Out Multi-Depth Validation (`44` docs, `~282K` tok):** `NLL(T=3) = 0.60574 < NLL(T=2) = 0.60636 < NLL(anchor_only) = 0.62414 < NLL(Stock T=1) = 0.63266` (**`state_gain_t3 = +0.01841` nats/tok = `68.4%` true recurrent state share**, `10.3×` higher than unregularized Coda SFT).
 
 ---
 

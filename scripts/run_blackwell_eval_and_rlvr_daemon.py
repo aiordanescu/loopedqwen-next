@@ -123,7 +123,7 @@ def main() -> None:
             out_root / "stock_t1_direct52",
             ckpt_label="stock_t1",
             batch_direct=b_direct,
-            max_tokens_direct=2048,
+            max_tokens_direct=4096,
         )
         print("[2gpu-stock-t1] Stock T=1 Direct52 complete; checking inbox for checkpoints!", flush=True)
     else:
@@ -155,7 +155,7 @@ def main() -> None:
                 out_root / "canary75_direct52",
                 ckpt_label="ckpt_0075",
                 batch_direct=b_direct,
-                max_tokens_direct=2048,
+                max_tokens_direct=4096,
             )
             canary_done = True
             print("[2gpu-canary75] Early Direct52 benchmark complete!", flush=True)
@@ -186,7 +186,7 @@ def main() -> None:
                 out_root / "sft300_direct52",
                 ckpt_label="ckpt_0150_sft",
                 batch_direct=b_direct,
-                max_tokens_direct=2048,
+                max_tokens_direct=4096,
             )
 
             if args.rlvr_steps > 0:
@@ -222,7 +222,7 @@ def main() -> None:
                     out_root / "rlvr_direct52",
                     ckpt_label=str(final_rlvr_ckpt.name),
                     batch_direct=b_direct,
-                    max_tokens_direct=2048,
+                    max_tokens_direct=4096,
                 )
 
                 rem_min = ((deadline_epoch - time.time()) / 60.0) if deadline_epoch is not None else 999.0
@@ -240,7 +240,7 @@ def main() -> None:
                         out_root / "canary75_direct52",
                         ckpt_label="ckpt_0075",
                         batch_direct=b_direct,
-                        max_tokens_direct=2048,
+                        max_tokens_direct=4096,
                     )
                 else:
                     print(
@@ -256,7 +256,7 @@ def main() -> None:
                     out_root / "sft300_xhigh_eval",
                     ckpt_label="ckpt_0150_sft",
                     batch_xhigh=b_xhigh,
-                    max_tokens_xhigh=10240,
+                    max_tokens_xhigh=20480,
                 )
 
             print("[2gpu-complete] All evaluation and Stage 2 RLVR tasks finished cleanly!", flush=True)

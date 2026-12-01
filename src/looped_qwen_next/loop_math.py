@@ -61,7 +61,7 @@ class LoopNextConfig:
     fp32_lora_eval: bool = False
     grad_checkpoint: bool = True
     loop_cd_omega: float = 0.15
-    loop_cd_ref: str = "prev"  # "prev" (s_{T-2}) | "first" (s_0)
+    loop_cd_ref: str = "first"  # "first" (s_0) | "prev" (s_{T-2})
     loop_cd_rms_match: bool = True
 
     def __post_init__(self) -> None:
@@ -180,6 +180,13 @@ class FourStreamWorkspaceEntry(nn.Module):
                 torch.zeros(self.max_extra_passes, self.hc_count, self.hidden_size, dtype=torch.float32)
             )
 
+        self._eval_zero_cache: Dict[Tuple[Optional[int], Optional[int]], bool] = {}
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self._eval_zero_cache.clear()
+        return self
+
     def effective_gates(
         self, p_eff: Optional[int], r_eff: Optional[int]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -191,9 +198,15 @@ class FourStreamWorkspaceEntry(nn.Module):
         return gs, gm
 
     def is_exact_zero(self, p_eff: Optional[int], r_eff: Optional[int]) -> bool:
+        key = (int(p_eff) if p_eff is not None else None, int(r_eff) if r_eff is not None else None)
+        if not self.training and key in self._eval_zero_cache:
+            return self._eval_zero_cache[key]
         with torch.no_grad():
             gs, gm = self.effective_gates(p_eff, r_eff)
-            return not (bool(torch.any(gs != 0).item()) or bool(torch.any(gm != 0).item()))
+            res = not (bool(torch.any(gs != 0).item()) or bool(torch.any(gm != 0).item()))
+        if not self.training:
+            self._eval_zero_cache[key] = res
+        return res
 
     def forward(
         self,
@@ -273,6 +286,13 @@ class GroupedCrossPassMixer(nn.Module):
                 torch.zeros(self.max_extra_passes, self.hc_count, self.hidden_size, dtype=torch.float32)
             )
 
+        self._eval_zero_cache: Dict[Tuple[Optional[int], Optional[int]], bool] = {}
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self._eval_zero_cache.clear()
+        return self
+
     def effective_gates(
         self, p_eff: Optional[int], r_eff: Optional[int]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -284,9 +304,15 @@ class GroupedCrossPassMixer(nn.Module):
         return g, dk
 
     def is_exact_zero(self, p_eff: Optional[int], r_eff: Optional[int]) -> bool:
+        key = (int(p_eff) if p_eff is not None else None, int(r_eff) if r_eff is not None else None)
+        if not self.training and key in self._eval_zero_cache:
+            return self._eval_zero_cache[key]
         with torch.no_grad():
             g, dk = self.effective_gates(p_eff, r_eff)
-            return not (bool(torch.any(g != 0).item()) or bool(torch.any(dk != 0).item()))
+            res = not (bool(torch.any(g != 0).item()) or bool(torch.any(dk != 0).item()))
+        if not self.training:
+            self._eval_zero_cache[key] = res
+        return res
 
     def forward(
         self,
@@ -353,6 +379,12 @@ class HorizonLoRALinear(nn.Module):
         self._active: bool = False
         self._p_eff: Optional[int] = None
         self._r_eff: Optional[int] = None
+        self._eval_b_is_zero: Optional[bool] = True
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self._eval_b_is_zero = None
+        return self
 
     def set_context(
         self, active: bool, p_eff: Optional[int] = None, r_eff: Optional[int] = None
@@ -376,8 +408,11 @@ class HorizonLoRALinear(nn.Module):
         y = self.base(x)
         if not self._active or self.rank <= 0:
             return y
-        if not self.training and not bool(torch.any(self.lora_b != 0).item()):
-            return y
+        if not self.training:
+            if self._eval_b_is_zero is None:
+                self._eval_b_is_zero = not bool(torch.any(self.lora_b != 0).item())
+            if self._eval_b_is_zero:
+                return y
 
         if self.training or self.fp32_eval:
             h = F.linear(x.float(), self.lora_a)

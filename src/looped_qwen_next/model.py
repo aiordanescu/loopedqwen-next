@@ -312,11 +312,39 @@ class LoopedQwen4Exp(nn.Module):
                         rank=loop_cfg.coda_lora_rank,
                         alpha=loop_cfg.lora_alpha,
                         max_extra_passes=0,
-                        gate_rank=loop_cfg.gate_lora_rank,
+                        gate_rank=0,  # Keep MoE router adaptation strictly inside recurrent Core
                     )
                 )
 
         self.prelude_unloaded = False
+
+    def unwrap_adapters(self) -> nn.Module:
+        """Restore `base_causal_lm` linear & router modules in-place so another `LoopNextConfig` can wrap it cleanly."""
+        for layer in self.text_model.layers:
+            if layer is None:
+                continue
+            if layer.layer_type == "linear_attention":
+                la = layer.linear_attn
+                for site in GDN_LORA_SITES:
+                    mod = getattr(la, site, None)
+                    if isinstance(mod, HorizonLoRALinear):
+                        setattr(la, site, mod.base)
+            else:
+                sa = layer.self_attn
+                for site in QSA_LORA_SITES:
+                    mod = getattr(sa, site, None)
+                    if isinstance(mod, HorizonLoRALinear):
+                        setattr(sa, site, mod.base)
+            sh = layer.mlp.shared_expert
+            for site in SHARED_MLP_LORA_SITES:
+                mod = getattr(sh, site, None)
+                if isinstance(mod, HorizonLoRALinear):
+                    setattr(sh, site, mod.base)
+            if isinstance(layer.mlp.gate, LoRARouterWrapper):
+                layer.mlp.gate = layer.mlp.gate.base_router
+        self._core_loras.clear()
+        self._coda_loras.clear()
+        return self.base_causal_lm
 
     def _wrap_layer_linears(
         self,
@@ -547,6 +575,7 @@ class LoopedQwen4Exp(nn.Module):
         return_pre_mixer: bool = False,
         apply_loop_cd: bool = False,
         loop_cd_omega: Optional[float] = None,
+        loop_cd_ref: Optional[str] = None,
         track_expert_jaccard: bool = False,
     ) -> LoopedForwardOutput:
         """Run Core `T` passes + Coda starting from Boundary-16 `anchor_h [B, S, 4 * D]`."""
@@ -742,8 +771,9 @@ class LoopedQwen4Exp(nn.Module):
         # --- Optional Inference-Time `LoopCD-Hidden` right before Coda `L32` ---
         coda_in = s_prev
         omega = float(self.loop_cfg.loop_cd_omega if loop_cd_omega is None else loop_cd_omega)
+        eff_cd_ref = self.loop_cfg.loop_cd_ref if loop_cd_ref is None else str(loop_cd_ref)
         if apply_loop_cd and not zero_gates and omega != 0.0 and T >= 2:
-            ref_s = s_0 if self.loop_cfg.loop_cd_ref == "first" else (s_penultimate if s_penultimate is not None else s_0)
+            ref_s = s_0 if eff_cd_ref == "first" else (s_penultimate if s_penultimate is not None else s_0)
             coda_in = apply_loop_cd_hidden(
                 s_prev,
                 ref_s,
@@ -806,6 +836,7 @@ class LoopedQwen4Exp(nn.Module):
         return_logits: bool = True,
         apply_loop_cd: bool = False,
         loop_cd_omega: Optional[float] = None,
+        loop_cd_ref: Optional[str] = None,
     ):
         """Full end-to-end forward from `input_ids` (used in tests, live-stem eval, and generation)."""
         T = 1 if control_t1 else int(num_passes if num_passes is not None else self.loop_cfg.num_passes)
@@ -834,6 +865,7 @@ class LoopedQwen4Exp(nn.Module):
             control_t1=control_t1,
             apply_loop_cd=apply_loop_cd,
             loop_cd_omega=loop_cd_omega,
+            loop_cd_ref=loop_cd_ref,
         )
         return self.lm_head(out.last_hidden_state) if return_logits else out
 
@@ -849,10 +881,23 @@ class LoopedQwen4Exp(nn.Module):
         base_lr: float = 1e-4,
         gate_lr_mult: float = 20.0,
         weight_decay: float = 0.01,
+        *,
+        lora_lr: Optional[float] = None,
+        scale_lora_by_out_dim: bool = False,
     ) -> Tuple[List[dict], List[nn.Parameter], List[nn.Parameter]]:
-        """Split trainable params into `(gate_and_norm_params: lr * gate_lr_mult, wd=0)` and `(lora_proj: lr, wd)`."""
+        """Split trainable params into gates (`lr * gate_lr_mult, wd=0`), entry/cross-pass mixers (`base_lr, wd`),
+        and LoRA projections (`lora_lr` with optional `sqrt(hidden / out_dim)` spectral balancing on fused QKV/Q+gate).
+        """
+        import math
+
+        eff_lora_lr = float(base_lr if lora_lr is None else lora_lr)
+        h_ref = float(max(1, self.loop_cfg.hidden_size))
+
         gate_params: List[nn.Parameter] = []
-        lora_params: List[nn.Parameter] = []
+        mixer_params: List[nn.Parameter] = []
+        lora_all_params: List[nn.Parameter] = []
+        lora_by_scale: Dict[float, List[nn.Parameter]] = {}
+
         gate_suffixes = (
             "g_state_base",
             "g_state_pass",
@@ -870,17 +915,53 @@ class LoopedQwen4Exp(nn.Module):
             "rem_delta",
             ".weight",  # GroupedRMSNorm weights inside entry/mixers
         )
+        mixer_suffixes = ("entry_a", "entry_b", "mix_a", "mix_b")
+
         for name, param in self.trainable_named_parameters():
             if name.endswith(gate_suffixes):
                 gate_params.append(param)
+            elif name.endswith(mixer_suffixes):
+                mixer_params.append(param)
+                lora_all_params.append(param)
             else:
-                lora_params.append(param)
+                lora_all_params.append(param)
+                mult = 1.0
+                if scale_lora_by_out_dim and name.endswith(".lora_b") and param.ndim == 2:
+                    out_dim = float(param.shape[0])
+                    if out_dim > h_ref:
+                        mult = round(math.sqrt(h_ref / out_dim), 4)
+                lora_by_scale.setdefault(mult, []).append(param)
 
-        groups = [
-            {"params": gate_params, "lr": float(base_lr) * float(gate_lr_mult), "weight_decay": 0.0, "group_name": "gates"},
-            {"params": lora_params, "lr": float(base_lr), "weight_decay": float(weight_decay), "group_name": "lora"},
+        groups: List[dict] = [
+            {
+                "params": gate_params,
+                "lr": float(base_lr) * float(gate_lr_mult),
+                "base_lr": float(base_lr) * float(gate_lr_mult),
+                "weight_decay": 0.0,
+                "group_name": "gates",
+            }
         ]
-        return groups, gate_params, lora_params
+        if mixer_params:
+            groups.append(
+                {
+                    "params": mixer_params,
+                    "lr": float(base_lr),
+                    "base_lr": float(base_lr),
+                    "weight_decay": float(weight_decay),
+                    "group_name": "entry_mixers",
+                }
+            )
+        for mult in sorted(lora_by_scale.keys(), reverse=True):
+            groups.append(
+                {
+                    "params": lora_by_scale[mult],
+                    "lr": eff_lora_lr * mult,
+                    "base_lr": eff_lora_lr * mult,
+                    "weight_decay": float(weight_decay),
+                    "group_name": f"lora_x{mult}",
+                }
+            )
+        return groups, gate_params, lora_all_params
 
     @staticmethod
     def _canonical_loop_key(name: str) -> str:
@@ -937,4 +1018,9 @@ class LoopedQwen4Exp(nn.Module):
         with torch.no_grad():
             for k, p in param_map.items():
                 p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
+        self.workspace_entry._eval_zero_cache.clear()
+        for m in self.cross_pass_mixers.values():
+            m._eval_zero_cache.clear()
+        for mod in self._core_loras + self._coda_loras:
+            mod._eval_b_is_zero = None
         return meta

@@ -110,8 +110,8 @@ def vectorized_qsa_indexer_forward(
         pad_lens = None
         num_blocks = kv_len // cr
     else:
-        pad_lens = pad_lens.to(device=hidden_states.device, dtype=torch.long)
         min_pad = int(pad_lens.min().item())
+        pad_lens = pad_lens.to(device=hidden_states.device, dtype=torch.long)
         num_blocks = max(0, (kv_len - min_pad) // cr)
 
     if num_blocks == 0:
@@ -451,6 +451,8 @@ if HAS_TRITON:
         tile_n = tl.program_id(1)
 
         exp_id = tl.load(ExpertIds_ptr + tile_m)
+        if exp_id < 0:
+            return
         m_start = tl.load(TileTokenStart_ptr + tile_m)
         m_end = tl.load(ExpertEnd_ptr + exp_id)
 
@@ -494,20 +496,32 @@ if HAS_TRITON:
         tl.store(out_ptrs, acc.to(Y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
 
 
-def _build_tile_schedule_sync_free(counts: torch.Tensor, offsets: torch.Tensor, block_m: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Build `(expert_ids, tile_token_starts)` on GPU when `total_tiles` is bounded."""
-    num_tiles_per_exp = (counts + block_m - 1) // block_m  # [E]
-    total_tiles = int(num_tiles_per_exp.sum().item())
-    if total_tiles == 0:
+def _build_tile_schedule_sync_free(
+    counts: torch.Tensor, offsets: torch.Tensor, block_m: int, m_tot: Optional[int] = None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build `(expert_ids, tile_token_starts)` on GPU with zero host-device syncs when `m_tot` is given."""
+    num_experts = int(counts.shape[0])
+    if m_tot is not None and m_tot <= 0:
         empty = torch.empty(0, dtype=torch.int32, device=counts.device)
         return empty, empty
-    exp_ids = torch.repeat_interleave(
-        torch.arange(counts.shape[0], dtype=torch.int32, device=counts.device),
-        num_tiles_per_exp,
-    )
-    tile_prefix = torch.cumsum(num_tiles_per_exp, dim=0) - num_tiles_per_exp
-    local_tile_idx = torch.arange(total_tiles, dtype=torch.int32, device=counts.device) - tile_prefix[exp_ids]
-    tile_starts = offsets[exp_ids] + local_tile_idx * block_m
+    num_tiles_per_exp = (counts + block_m - 1) // block_m  # [E]
+    if m_tot is None:
+        total_tiles = int(num_tiles_per_exp.sum().item())
+        if total_tiles == 0:
+            empty = torch.empty(0, dtype=torch.int32, device=counts.device)
+            return empty, empty
+        max_tiles = total_tiles
+    else:
+        max_tiles = (int(m_tot) // int(block_m)) + min(int(m_tot), num_experts)
+    tile_cum = torch.cumsum(num_tiles_per_exp, dim=0, dtype=torch.int32)
+    t_idx = torch.arange(max_tiles, dtype=torch.int32, device=counts.device)
+    exp_ids = torch.searchsorted(tile_cum, t_idx, right=True).to(torch.int32)
+    valid = exp_ids < num_experts
+    safe_exp = exp_ids.clamp(max=max(0, num_experts - 1))
+    tile_prefix = tile_cum - num_tiles_per_exp
+    local_tile_idx = t_idx - tile_prefix[safe_exp]
+    tile_starts = torch.where(valid, offsets[safe_exp] + local_tile_idx * block_m, 0)
+    exp_ids = torch.where(valid, exp_ids, -1)
     return exp_ids, tile_starts
 
 
@@ -560,7 +574,7 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
         if use_triton and m_tot > 0:
             with torch.cuda.device(hidden_states.device):
                 block_m, block_n, block_k = 64, 64, 64
-                exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
+                exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m, m_tot=m_tot)
                 n_tiles = exp_ids.shape[0]
                 _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(two_i, block_n))](
                     x_sorted,
@@ -723,7 +737,7 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
             if use_triton and m_tot > 0:
                 with torch.cuda.device(d_out.device):
                     block_m, block_n, block_k = 64, 64, 64
-                    exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
+                    exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m, m_tot=m_tot)
                     n_tiles = exp_ids.shape[0]
                     # d_mid = dy_weighted @ down_proj[e] (`down_proj` has shape [E, H, I], i.e. [E, K=H, N=I], TRANSPOSE_W=True!)
                     _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(inter_dim, block_n))](

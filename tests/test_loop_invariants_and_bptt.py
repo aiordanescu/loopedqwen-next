@@ -505,7 +505,7 @@ def test_checkpoint_roundtrip_and_vllm_controller_parity(tmp_path: Path):
         coda_lora_layers=lcfg.coda_lora_layers,
         fp32_lora_eval=False,
         loop_cd_omega=0.15,
-        loop_cd_ref="prev",
+        loop_cd_ref="first",
     )
     ctrl = LoopedQwen4ExpController(
         base_layers=vllm_base.model.layers,
@@ -877,5 +877,155 @@ def test_eval_and_rlvr_pipeline_end_to_end_smoke(tmp_path: Path):
         actor, gen, tok, items, tmp_path / "rlvr_out", steps=1, prompts_per_step=1, group_t3=2, group_t1=1, max_gen_tokens=4, max_seq_len=16
     )
     assert ckpt_out.exists()
+
+
+def test_v2_upgrades_compaction_router_lora_and_pipeline_packed():
+    """Verify Option A + B upgrades:
+    1. `unwrap_adapters` + `gate_lora_rank=4` + `coda_lora_layers=2` (freezing final readout layers!)
+    2. `parameter_groups(lora_lr=2.5e-5, scale_lora_by_out_dim=True)` spectral LR balancing
+    3. `forward_from_anchor_pipeline` packed multi-doc parity + `stash_prelude_for_2gpu_sft` / `restore_prelude_for_2gpu_infer`
+    4. `BatchedLoopedKVGenerator.generate_batch(..., compact_finished=True)` bit-exactness vs `compact_finished=False`
+       when either the padded or unpadded row stops early, with `loop_cd_ref="first"`.
+    """
+    from looped_qwen_next.infer_cache import (
+        BatchedLoopedKVGenerator,
+        forward_from_anchor_pipeline,
+        restore_prelude_for_2gpu_infer,
+        stash_prelude_for_2gpu_sft,
+    )
+
+    _, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=404)
+    ids_probe = torch.randint(3, 90, (1, 14), dtype=torch.long)
+    with torch.no_grad():
+        stock_logits = base_lm(ids_probe).logits.clone()
+
+    # Wrap with v1 config (coda=4, gate=0), perturb weights, then unwrap & re-wrap with v2 config (coda=2, gate=4)!
+    m_v1 = LoopedQwen4Exp(base_lm, make_tiny_loop_cfg(num_passes=3, grad_checkpoint=False))
+    with torch.no_grad():
+        for n, p in m_v1.trainable_named_parameters():
+            if "lora_b" in n or "g_state" in n:
+                p.normal_(0, 0.1)
+    unwrapped = m_v1.unwrap_adapters()
+
+    cfg_v2 = LoopNextConfig(
+        core_start=4,
+        core_end=8,
+        num_passes=3,
+        max_passes=6,
+        max_trained_passes=4,
+        hc_count=4,
+        hidden_size=64,
+        entry_rank=16,
+        mixer_rank=16,
+        mixer_layers=(7,),
+        lora_rank=4,
+        lora_alpha=8.0,
+        coda_lora_rank=4,
+        coda_lora_layers=2,  # Leaves L10..11 frozen beneath lm_head!
+        gate_lora_rank=4,    # Enables Core MoE router LoRA!
+        loop_cd_ref="first",
+        grad_checkpoint=True,
+    )
+    m_v2 = LoopedQwen4Exp(unwrapped, cfg_v2).eval()
+    with torch.no_grad():
+        assert torch.allclose(m_v2(ids_probe, num_passes=1), stock_logits, atol=1e-5, rtol=1e-5)
+        assert torch.equal(m_v2(ids_probe, num_passes=1), m_v2(ids_probe, num_passes=3))
+
+    groups, _, _ = m_v2.parameter_groups(base_lr=1e-4, lora_lr=2.5e-5, gate_lr_mult=15.0, scale_lora_by_out_dim=True)
+    gnames = [g["group_name"] for g in groups]
+    assert "gates" in gnames and "entry_mixers" in gnames and any(x.startswith("lora_x") for x in gnames)
+    # QSA q_proj has out_features = 4 * 32 * 2 = 256 > hidden_size=64 -> scaled by sqrt(64/256) = 0.5!
+    assert "lora_x0.5" in gnames
+
+    # Perturb v2 weights (including router LoRA!) and verify router grad + packed pipeline parity + stash/restore
+    torch.manual_seed(405)
+    with torch.no_grad():
+        for n, p in m_v2.trainable_named_parameters():
+            if any(k in n for k in ("lora_b", "g_state", "g_mix", "gamma", "dkappa")):
+                p.normal_(0, 0.12)
+
+    anc_a = m_v2.produce_boundary_anchor(torch.randint(3, 90, (1, 9), dtype=torch.long))
+    anc_b = m_v2.produce_boundary_anchor(torch.randint(3, 90, (1, 11), dtype=torch.long))
+    sp = pack_documents_4tok_aligned([9, 11], pack_len=24)[0]
+    packed_anc = torch.zeros((1, 24, cfg_v2.stream_dim), dtype=torch.float32)
+    packed_anc[:, 0:9, :] = anc_a
+    packed_anc[:, 12:23, :] = anc_b
+
+    stash = stash_prelude_for_2gpu_sft(m_v2, sft_split_layer=8, dev0="cpu", dev1="cpu")
+    m_v2.train()
+    h_pipe, t_pipe = forward_from_anchor_pipeline(
+        m_v2,
+        packed_anc,
+        position_ids=sp.position_ids,
+        num_passes=3,
+        doc_ids=sp.doc_ids,
+        cu_seqlens=sp.cu_seqlens,
+        return_teacher_coda=True,
+    )
+    h_pipe.sum().backward()
+    router_grads = [p.grad.abs().sum().item() for n, p in m_v2.trainable_named_parameters() if ".mlp.gate." in n and p.grad is not None]
+    assert len(router_grads) > 0 and sum(router_grads) > 0.0
+    m_v2.zero_grad(set_to_none=True)
+    restore_prelude_for_2gpu_infer(m_v2, stash)
+
+    m_v2.eval()
+    with torch.no_grad():
+        h_ref = m_v2.forward_from_anchor(
+            packed_anc, position_ids=sp.position_ids, num_passes=3, doc_ids=sp.doc_ids, cu_seqlens=sp.cu_seqlens
+        ).last_hidden_state
+        assert torch.allclose(h_pipe.detach(), h_ref, atol=1e-5, rtol=1e-5)
+
+    # Verify active-batch KV+GDN+PLE compaction (`compact_finished=True` == `compact_finished=False`)!
+    gen = BatchedLoopedKVGenerator(m_v2)
+    p0 = [41, 16, 48, 88, 12, 55, 29]
+    p1 = [19, 33, 44, 11, 22, 77, 81, 14, 28, 37, 63, 49, 51, 62, 71, 84, 15]
+    solo0 = gen.generate_batch(
+        [p0], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=()
+    )
+    ref_no_compact = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(), compact_finished=False
+    )
+    assert ref_no_compact[0].token_ids == solo0[0].token_ids
+    # Case A: unpadded row 1 hits stop token at step 2 -> leaves left-padded row 0 running compacted!
+    stop_tok_row1 = ref_no_compact[1].token_ids[2]
+    res_c1 = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(stop_tok_row1,), compact_finished=True
+    )
+    res_nc1 = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(stop_tok_row1,), compact_finished=False
+    )
+    assert res_c1[0].token_ids == res_nc1[0].token_ids and res_c1[1].token_ids == res_nc1[1].token_ids
+
+    # Case B: left-padded row 0 hits stop token at step 1 -> leaves unpadded row 1 running compacted!
+    stop_tok_row0 = ref_no_compact[0].token_ids[1]
+    res_c0 = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(stop_tok_row0,), compact_finished=True
+    )
+    res_nc0 = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(stop_tok_row0,), compact_finished=False
+    )
+    assert res_c0[0].token_ids == res_nc0[0].token_ids and res_c0[1].token_ids == res_nc0[1].token_ids
+
+    # Case C: chunked prefill (`prefill_chunk_size=5`) == unchunked (`prefill_chunk_size=0`) bit-for-bit,
+    # AND `load_loop_checkpoint` on `.eval()` invalidates cached `_eval_b_is_zero` / `_eval_zero_cache`!
+    res_unchunked = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(), prefill_chunk_size=0
+    )
+    res_chunked5 = gen.generate_batch(
+        [p0, p1], num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first", max_new_tokens=9, temperature=0.0, stop_token_ids=(), prefill_chunk_size=5
+    )
+    assert res_chunked5[0].token_ids == res_unchunked[0].token_ids and res_chunked5[1].token_ids == res_unchunked[1].token_ids
+
+    ckpt_tmp = Path("/tmp/test_eval_cache_invalidation.safetensors")
+    sd_mod = m_v2.loop_state_dict()
+    for k in sd_mod:
+        if "lora_b" in k or "g_state_base" in k:
+            sd_mod[k] = sd_mod[k] + 0.05
+    import safetensors.torch as st_torch
+    st_torch.save_file(sd_mod, str(ckpt_tmp))
+    m_v2.load_loop_checkpoint(ckpt_tmp, verify_sha256=False)
+    assert all(mod._eval_b_is_zero is None for mod in m_v2._core_loras + m_v2._coda_loras)
+    ckpt_tmp.unlink(missing_ok=True)
+
 
 

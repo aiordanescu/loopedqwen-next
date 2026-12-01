@@ -116,6 +116,8 @@ def main() -> None:
         "hc_count": lcfg.hc_count,
         "hidden_size": lcfg.hidden_size,
         "mixer_layers": list(lcfg.mixer_layers),
+        "coda_lora_layers": lcfg.coda_lora_layers,
+        "gate_lora_rank": lcfg.gate_lora_rank,
         "loop_cd_omega": args.cd_omega,
         "loop_cd_ref": lcfg.loop_cd_ref,
         "dtype": args.dtype,

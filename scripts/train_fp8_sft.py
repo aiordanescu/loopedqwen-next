@@ -106,10 +106,13 @@ def collate_packed_anchor_bin(
     pack_len: int,
     stream_dim: int,
     device: torch.device,
+    *,
+    per_doc_ce: bool = True,
 ) -> Dict[str, torch.Tensor]:
-    """Assemble `[1, pack_len, 4 * D]` BF16 anchor + next-token labels + `cu_seqlens` + `doc_ids` + `think_mask`."""
+    """Assemble `[1, pack_len, 4 * D]` BF16 anchor + next-token labels + per-doc CE weights + `cu_seqlens` + `doc_ids`."""
     anchor_buf = torch.zeros((1, pack_len, stream_dim), dtype=torch.bfloat16, device=device)
     labels_buf = torch.full((1, pack_len), -100, dtype=torch.long, device=device)
+    ce_weights_buf = torch.zeros((1, pack_len), dtype=torch.float32, device=device)
     think_buf = torch.zeros((1, pack_len), dtype=torch.bool, device=device)
     doc_ids = torch.zeros((1, pack_len), dtype=torch.int32, device=device)
     pos_ids = torch.zeros((1, pack_len), dtype=torch.long, device=device)
@@ -129,7 +132,13 @@ def collate_packed_anchor_bin(
             mask_upto = max(0, int(meta.prompt_len) - 1)
             if mask_upto > 0:
                 tgt[:mask_upto] = -100
-            labels_buf[0, cursor : cursor + L - 1] = tgt.to(device=device)
+            tgt_dev = tgt.to(device=device)
+            labels_buf[0, cursor : cursor + L - 1] = tgt_dev
+            valid_doc = tgt_dev != -100
+            n_sup = int(valid_doc.sum().item())
+            if n_sup > 0:
+                w_tok = (1.0 / float(n_sup)) if per_doc_ce else 1.0
+                ce_weights_buf[0, cursor : cursor + L - 1] = valid_doc.float() * w_tok
 
         if "think_mask" in tensors and L > 1:
             think_buf[0, cursor : cursor + L - 1] = tensors["think_mask"][: L - 1].to(device=device)
@@ -147,6 +156,7 @@ def collate_packed_anchor_bin(
     return {
         "anchor_h": anchor_buf,
         "labels": labels_buf,
+        "ce_weights": ce_weights_buf,
         "think_mask": think_buf,
         "doc_ids": doc_ids,
         "position_ids": pos_ids,
@@ -302,17 +312,24 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--steps", type=int, default=300, help="Optimizer steps (at 49k tok/step, 300 = 14.7M tok)")
     ap.add_argument("--pack-len", type=int, default=24576, help="4-token-aligned packed sequence length")
     ap.add_argument("--grad-accum", type=int, default=2, help="Microbatches per optimizer step")
-    ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--gate-lr-mult", type=float, default=20.0)
+    ap.add_argument("--lr", type=float, default=1e-4, help="Entry/cross-pass mixer base LR")
+    ap.add_argument("--lora-lr", type=float, default=2.5e-5, help="Core/Coda LoRA LR (decoupled per loop_sft.py)")
+    ap.add_argument("--gate-lr-mult", type=float, default=15.0)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--warmup-steps", type=int, default=25)
+    ap.add_argument("--warmup-steps", type=int, default=15)
     ap.add_argument("--lam-kl", type=float, default=0.20)
     ap.add_argument("--lam-stop", type=float, default=0.15)
+    ap.add_argument("--ret-frac", type=float, default=0.25)
+    ap.add_argument("--long-upsample-factor", type=int, default=1)
+    ap.add_argument("--per-doc-ce", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--scale-lora-by-out-dim", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
-    ap.add_argument("--train-passes", type=str, default="2,3,4", help="Pass depths sampled during SFT")
+    ap.add_argument("--train-passes", type=str, default="2,3", help="Pass depths sampled during SFT")
     ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
     ap.add_argument("--core-start", type=int, default=16)
     ap.add_argument("--core-end", type=int, default=32)
+    ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
+    ap.add_argument("--gate-lora-rank", type=int, default=8, help="Core MoE router LoRA rank")
     ap.add_argument("--mixer-layers", type=str, default="19,23,27,31")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--abort-check-step", type=int, default=75)
@@ -363,6 +380,9 @@ def main() -> None:
         num_passes=max(pass_choices),
         max_trained_passes=max(pass_choices),
         mixer_layers=mixer_layers,
+        coda_lora_layers=args.coda_lora_layers,
+        gate_lora_rank=args.gate_lora_rank,
+        loop_cd_ref="first",
     )
     model = LoopedQwen4Exp(base_lm, loop_cfg)
     model.unload_prelude_and_ple()
@@ -379,9 +399,20 @@ def main() -> None:
     if not sup_entries:
         raise RuntimeError(f"No 'sup' entries found in {args.anchor_store}")
 
-    sched = DualCursorPackedScheduler(sup_entries, ret_entries, pack_len=args.pack_len, seed=args.seed)
+    sched = DualCursorPackedScheduler(
+        sup_entries,
+        ret_entries,
+        pack_len=args.pack_len,
+        ret_frac=args.ret_frac,
+        long_upsample_factor=args.long_upsample_factor,
+        seed=args.seed,
+    )
     groups, gate_params, lora_params = model.parameter_groups(
-        base_lr=args.lr, gate_lr_mult=args.gate_lr_mult, weight_decay=args.weight_decay
+        base_lr=args.lr,
+        gate_lr_mult=args.gate_lr_mult,
+        weight_decay=args.weight_decay,
+        lora_lr=args.lora_lr,
+        scale_lora_by_out_dim=args.scale_lora_by_out_dim,
     )
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8)
 
@@ -391,8 +422,8 @@ def main() -> None:
     for step in range(1, args.steps + 1):
         t_step = time.perf_counter()
         lr_mult = cosine_lr_mult(step - 1, args.steps, args.warmup_steps)
-        opt.param_groups[0]["lr"] = args.lr * args.gate_lr_mult * lr_mult
-        opt.param_groups[1]["lr"] = args.lr * lr_mult
+        for pg in opt.param_groups:
+            pg["lr"] = pg["base_lr"] * lr_mult
 
         opt.zero_grad(set_to_none=True)
         tot_loss = tot_ce = tot_kl = tot_stop = 0.0
@@ -401,7 +432,9 @@ def main() -> None:
 
         for _ in range(args.grad_accum):
             bucket_kind, docs, _ = sched.next_bin()
-            batch = collate_packed_anchor_bin(store, docs, args.pack_len, loop_cfg.stream_dim, device)
+            batch = collate_packed_anchor_bin(
+                store, docs, args.pack_len, loop_cfg.stream_dim, device, per_doc_ce=args.per_doc_ce
+            )
             track_j = step % 25 == 0
             out = model.forward_from_anchor(
                 batch["anchor_h"],
@@ -413,11 +446,11 @@ def main() -> None:
                 return_teacher_coda=(args.lam_kl > 0.0 or args.lam_stop > 0.0),
                 track_expert_jaccard=track_j,
             )
-            # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use CE + KL + Bernoulli stop guard
+            # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use per-doc CE + KL + Bernoulli stop guard
             ce_mask = (
-                torch.zeros_like(batch["labels"], dtype=torch.float32)
+                torch.zeros_like(batch["ce_weights"], dtype=torch.float32)
                 if bucket_kind == "ret"
-                else torch.ones_like(batch["labels"], dtype=torch.float32)
+                else batch["ce_weights"]
             )
             res = chunked_head_ce_kl_stop(
                 out.last_hidden_state,

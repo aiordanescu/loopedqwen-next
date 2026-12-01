@@ -223,7 +223,12 @@ def evaluate_on_loaded_generator(
         right = _gen_batch_oom_safe(sub_prompts[mid:], **gkw)
         return left + right
 
-    for arm_name, num_t, cd_omega in arms:
+    for arm_spec in arms:
+        if len(arm_spec) == 4:
+            arm_name, num_t, cd_omega, cd_ref = arm_spec  # type: ignore[misc]
+        else:
+            arm_name, num_t, cd_omega = arm_spec  # type: ignore[misc]
+            cd_ref = gen.model.loop_cfg.loop_cd_ref
         t0_arm = time.perf_counter()
         raw_results: Dict[int, Tuple[str, int, str, float, int]] = {}
         suite_wall_s: Dict[str, float] = {}
@@ -246,7 +251,7 @@ def evaluate_on_loaded_generator(
                 sub_prompts = [prompt_ids_all[i] for i in sub_idx]
                 print(
                     f"[eval:{arm_name}:{sname}] Direct batch {b0 // batch_direct + 1} "
-                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, instance={hw['instance_type']})",
+                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, max_tok={max_tokens_direct}, instance={hw['instance_type']})",
                     flush=True,
                 )
                 tb = time.perf_counter()
@@ -254,6 +259,7 @@ def evaluate_on_loaded_generator(
                     sub_prompts,
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
+                    loop_cd_ref=cd_ref,
                     max_new_tokens=max_tokens_direct,
                     temperature=0.0,
                     seed=42,
@@ -272,7 +278,7 @@ def evaluate_on_loaded_generator(
                 sub_prompts = [prompt_ids_all[i] for i in sub_idx]
                 print(
                     f"[eval:{arm_name}:{sname}] xhigh batch {b0 // batch_xhigh + 1}/{math.ceil(len(s_xhigh)/max(1,batch_xhigh))} "
-                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, instance={hw['instance_type']})",
+                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, max_tok={max_tokens_xhigh}, instance={hw['instance_type']})",
                     flush=True,
                 )
                 tb = time.perf_counter()
@@ -280,6 +286,7 @@ def evaluate_on_loaded_generator(
                     sub_prompts,
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
+                    loop_cd_ref=cd_ref,
                     max_new_tokens=max_tokens_xhigh,
                     temperature=0.6,
                     top_p=0.95,
@@ -374,6 +381,9 @@ def evaluate_on_loaded_generator(
             "instance_type": hw["instance_type"],
             "num_passes": num_t,
             "cd_omega": cd_omega,
+            "cd_ref": cd_ref,
+            "max_tokens_direct": max_tokens_direct,
+            "max_tokens_xhigh": max_tokens_xhigh,
             "gen_wall_s": round(gen_wall, 2),
             "grade_wall_s": round(grade_wall, 2),
             "total_prompt_tokens": tot_arm_prompt_tok,
@@ -404,8 +414,13 @@ def main() -> None:
     for spec in args.arms.split(","):
         if not spec.strip():
             continue
-        name, t_str, om_str = spec.strip().split(":")
-        arms.append((name, int(t_str), float(om_str)))
+        parts = spec.strip().split(":")
+        if len(parts) == 4:
+            name, t_str, om_str, ref_str = parts
+            arms.append((name, int(t_str), float(om_str), ref_str))
+        else:
+            name, t_str, om_str = parts
+            arms.append((name, int(t_str), float(om_str)))
 
     n_gpus = torch.cuda.device_count()
     dev0 = "cuda:0" if n_gpus >= 1 else "cpu"

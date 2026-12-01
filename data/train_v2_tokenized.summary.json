@@ -1,0 +1,26 @@
+{
+  "total_rows": 539,
+  "by_bucket": {
+    "val": 44,
+    "sup": 399,
+    "ret": 96
+  },
+  "sup_by_effort_docs": {
+    "xhigh": 186,
+    "medium": 54,
+    "low": 41,
+    "direct": 118
+  },
+  "ret_by_effort_docs": {
+    "direct": 34,
+    "low": 21,
+    "xhigh": 27,
+    "medium": 14
+  },
+  "tokens_by_bucket": {
+    "sup": 1969972,
+    "ret": 244764,
+    "val": 282384
+  },
+  "val_preserved_exact_44": true
+}

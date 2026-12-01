@@ -1,40 +1,39 @@
 # `loopedqwen-next`: Recurrent-Depth `Qwen3.8-Flash-Next` (`qwen4_exp`)
 
-End-to-end training, custom H200/Blackwell/H100 CUDA + Triton + `FLA` kernels, persistent 2-GPU hybrid KV/GDN/PLE inference & GSPO RLVR pipeline, paired `2 × 2` (`LoopCD × Depth`) statistical benchmark suite, and `mlx-serve` exporter for **Looped `Qwen/Qwen3.8-Flash-Next-FP8`** (`180B` total / `~6B` active + `51.2B` 3-gram PLE, `model_type: qwen4_exp`).
+End-to-end training, custom H200/Blackwell/H100 CUDA + Triton + `FLA` kernels, persistent 2-GPU hybrid KV/GDN/PLE inference & SFT-v2 pipeline, baseline-matched paired benchmark suite, and `mlx-serve` exporter for **Looped `Qwen/Qwen3.8-Flash-Next-FP8`** (`180B` total / `~6B` active + `51.2B` 3-gram PLE, `model_type: qwen4_exp`).
 
-See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/final_paired_scorecards_2026-12-01.json`](results/final_paired_scorecards_2026-12-01.json) for complete `2 × 2` (`{T=2, T=3} × {LoopCD OFF, LoopCD ON}`) benchmark tables, hardware/token/wall-time telemetry, root-cause diagnostics, and verified H200/H100 kernel benchmarks.
-
----
-
-## Key Headline Results
-
-* **Held-Out Multi-Depth Validation (`SFT-150`, `44` docs, `~280K` tok):** Strict monotonic improvement across recurrent passes:
-  $$\text{NLL}(T{=}3)=\mathbf{0.61244} < \text{NLL}(T{=}2)=\mathbf{0.61292} < \text{NLL}(\text{anchor\_only})=\mathbf{0.61471} < \text{NLL}(\text{Stock }T{=}1)=\mathbf{0.63266}$$
-  (`loop_gain_t3 = +0.02022` nats/tok, `state_gain_t3 = +0.00227` nats/tok over `anchor_only`).
-* **`2 × 2` (`LoopCD × Depth`) Live Generation (`SFT-150` on `LCB v6 Medium Direct52`, `2× NVIDIA H100 80GB HBM3`):**
-  * **`t3` (`T=3`, LoopCD OFF `ω=0.0`):** **`25 / 52` (`48.08%`, `+5.77 pp` over `t2`, `15` cap hits, `837.5` median tok)** — strongest looped arm overall (`+4` `T=1 fail -> T=3 pass` recoveries).
-  * **`t2_cd15` (`T=2`, LoopCD ON `ω=0.15`):** **`24 / 52` (`46.15%`, `+3.84 pp` over `t2 = 42.31%`)**, demonstrating that `loop_cd_ref = "prev"` helps when contrasting $s_1$ vs unlooped $s_0$ (`T=2`) while over-subtracting converged features when contrasting $s_2$ vs $s_1$ at `T=3` (`40.38%`).
-* **`mlx-serve` Sidecar Bundles Exported (`8` total):** `sft_150_{t2,t2_cd15,t3,t3_cd15}` (recommended: **`sft_150_t3`** and **`sft_150_t2_cd15`**) and `rlvr_6_{t2,t2_cd15,t3,t3_cd15}`.
+See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/final_paired_scorecards_2026-12-01.json`](results/final_paired_scorecards_2026-12-01.json) for complete benchmark tables, hardware/token/wall-time telemetry, forensic diagnostics, and verified H200/H100 kernel benchmarks.
 
 ---
 
-## Architecture & Kernel Highlights
+## Key Headline Results (Option A + Option B SFT-v2, Exact `max_tokens=4,096` Parity)
 
-* **Macro-Block Split (`48L = 12 × [3 GDN + 1 QSA]`):**
-  * **Prelude `L0..15` (Frozen):** `embed_tokens` + `L1` `51.2 GiB` FP8 3-gram PLE + `4` macro-blocks $\rightarrow$ Boundary-16 `[S, 4, 2560]` BF16 anchor (`20,480 B/tok`, SHA-256 verified).
-  * **Recurrent Core `L16..31` (`T` passes):** `12` Gated DeltaNet + `4` Qwen Sparse Attention (`L19, 23, 27, 31`) layers with 4-stream `FourStreamWorkspaceEntry` (`r=128`, FP32 internal, exact Step-0 `T=1 == T=2 == T=3` identity `diff == 0.0`), macro-block `GroupedCrossPassMixer`s, and horizon-conditioned `(p_eff, rem_eff)` rank-modulated Stem LoRA (`r=16, alpha=32`, `38.36M` trainable parameters).
-  * **Coda `L32..47`:** `4` macro-blocks (`coda_lora` active iff `T > 1`), optional `LoopCD-Hidden` (`ω=0.15, ref="prev"`) before `L32`, online `s_0` teacher top-128 KL + Bernoulli `</think>` stop-hazard matching, and `hyper_connection_mixer` $\rightarrow$ `lm_head` (`V=248,320`).
-* **Verified H200 & Multi-GPU H100 Memory / Throughput Optimizations (`11 / 11` `pytest`):**
-  1. **Batch-Scaled Checkpointed `index_select` Block-Sparse QSA (`h200_kernels.py`):** Cuts `S=16,384` QSA backward peak VRAM from **`97.97 GiB` $\rightarrow$ `2.98 GiB`** (`32.9×`) and `B=26` prefill peak to `3.82 GiB`.
-  2. **Tiled `4,096`-Token Deterministic `FrozenFP8GroupedMoEFn` (`h200_kernels.py`):** Eliminates `18.9 GiB` FP32 `top-10` reduction scratch (`B26_MOE_PEAK = 4.31 GiB`, `diff == 0.0` determinism) with multi-GPU `torch.cuda.device` Triton context binding.
-  3. **Zero-Recompile `FLA 0.4.0` GVA Integration (`model.py`, `infer_cache.py`):** `7,415.1 tok/s` Boundary-16 anchor pass (`10.5×` speedup), `950 tok/s` `T=2` / `672 tok/s` `T=3` H200 SFT, and `111.6 tok/s` `T=2` / `86.7 tok/s` `T=3` 2-GPU cached decode.
+* **Held-Out Multi-Depth Validation (`SFT-v2 ckpt_0020`, `44` docs, `~282K` tok):** All-time best held-out NLL and **`10.3×` higher true recurrent state carry** (`state_gain_t3 = nll_anchor_only_t2 - nll_t3`) vs `SFT-v1 ckpt_0150`:
+  $$\text{NLL}(T{=}3)=\mathbf{0.60574} < \text{NLL}(T{=}2)=\mathbf{0.60636} < \text{NLL}(\text{anchor\_only})=\mathbf{0.62414} < \text{NLL}(\text{Stock }T{=}1)=\mathbf{0.63266}$$
+  (`loop_gain_t3 = +0.02693` nats/tok; **`state_gain_t3 = +0.01841` nats/tok = `68.4%` of total loop gain** vs `8.7%` in `SFT-v1 ckpt_0150`).
+* **Baseline-Matched `LCB v6 Medium Direct52` (`max_tokens=4,096`, `temperature=0.0` vs DeepInfra `Stock T=1` `29/52 = 55.77%`):**
+  * **Option B `SFT-v2 ckpt_0020` `t3` (`T=3, ω=0.0`):** **`31 / 52` (`59.62%`, `+3.85 pp` over `Stock T=1`)** with **`-53.5%` fewer completion tokens** (`757.5` vs `1,630.0`, median `367.0`), **`4×` fewer cap hits** (`3` vs `12–15`), and **`0 / 52` subword glitches or pre-code prose** (`+7` hard wins / `-5` losses).
+  * **Option A `SFT-v1 ckpt_0025` `t3` (`T=3, ω=0.0`):** **`31 / 52` (`59.62%`, `+3.85 pp` over `Stock T=1`)** (`+4` wins / `-2` losses, `1,606.1` mean tokens); `t3_cd15_first` (`ω=0.15, loop_cd_ref="first"`) recovered **`+11.54 pp`** (`29/52 = 55.77%`) over `SFT-v1 ckpt_0150` `ref="prev"` (`44.23%`) while confirming `ω=0.0 > ω=0.15` on `Direct52`.
+  * **Complementary Wins:** `Union(ckpt_0025 t3, SFT-v2 ckpt_0020 t3)` solves **`37 / 52` (`71.15%`, `+15.38 pp` above `Stock T=1`)**.
+* **`mlx-serve` Sidecar Bundles Exported:** Recommended **`sft_v2_ckpt_0020_t3`** (`720` BF16 tensors, `L40..47` untouched, Core router LoRA `r=8`), plus `sft_v2_ckpt_0020_t3_cd15_first` and `sft_v1_ckpt_0025_t3`.
+
+---
+
+## SFT-v2 Architecture & Kernel Highlights (`12 / 12` `pytest`)
+
+* **Protected Readout + Pass-Conditioned Expert Routing (`model.py`):**
+  * **Coda `coda_lora_layers = 8` (`L32..39` only):** Leaves final lexical readout macro-block `L40..47` **100% frozen** beneath `lm_head`, eliminating `"base"`/`"order"` subword attractors (`34 -> 0`).
+  * **Core `LoRARouterWrapper` (`gate_lora_rank = 8` on `L16..31`):** Lets extra recurrent passes dynamically shift `top-10 / 512` expert selection as latent state refines.
+  * **Spectrally Scaled Decoupled LoRA LR:** `lora_lr = 3.0e-5` scaled by $\sqrt{2560 / d_{\text{out}}}$ (`0.6455×` on `6,144`-dim, `0.50×` on `10,240`-dim `in_proj_qkv`, `0.4564×` on `12,288`-dim `q_proj`), `ret_frac = 0.25` pure online `s_0` teacher KL, and `--per-doc-ce` equal per-problem weighting.
+* **Zero-Sync `B=52` Chunked-Prefill + Active-Batch Compaction (`infer_cache.py`, `h200_kernels.py`):**
+  * `prefill_chunk_size = 128` (`< 1.5 GiB` prefill activation VRAM so `B=52` runs in a single pass on `80 GB H100` without OOM splitting), lossless active-row KV+GDN+PLE cache compaction as sequences hit EOS, `torch.searchsorted` zero-sync Triton FP8 MoE tile scheduling (`0` `.item()` GPU sync stalls across all 80 layers/tok), and fused pointwise `seq_len=1` GDN `conv_state` update (`130.3 tok/s` peak `T=3` 2-GPU decode, `5.8×` faster wall-clock per arm).
 
 ---
 
 ## Repository Layout
 
 * `src/looped_qwen_next/` — `loop_math.py`, `h200_kernels.py`, `model.py`, `anchor_store.py`, `infer_cache.py`
-* `scripts/` — `produce_fp8_anchors.py`, `train_fp8_sft.py`, `train_fp8_rlvr.py`, `eval_vllm_paired.py`, `run_blackwell_eval_and_rlvr_daemon.py`, `export_mlx_serve_loop.py`
-* `results/final_paired_scorecards_2026-12-01.json` — Complete held-out NLL, `2×2` `SFT-150` & `RLVR-6` scorecards, hardware/token/time telemetry, and cost ledger
-* `cloud/` — Supervised auto-deleting RunPod launchers (`launch_sft_h200.sh`, `launch_eval_rlvr_blackwell.sh`, `watch_existing_2gpu_pod.sh`)
-* `tests/test_loop_invariants_and_bptt.py` — `11/11` unit & end-to-end pipeline test suite
+* `scripts/` — `build_sft_v2_dataset.py`, `run_option_ab_2gpu_pipeline.py`, `eval_option_b_ckpt.py`, `train_fp8_sft.py`, `eval_vllm_paired.py`, `export_mlx_serve_loop.py`
+* `results/final_paired_scorecards_2026-12-01.json` — Complete SFT-v1, Option A, and Option B SFT-v2 scorecards, hardware/token/time telemetry, and cost ledger
+* `cloud/` — Budget-capped auto-deleting RunPod launchers (`launch_option_ab_2gpu.sh`, `launch_sft_h200.sh`, `launch_eval_rlvr_blackwell.sh`)
+* `tests/test_loop_invariants_and_bptt.py` — `12/12` unit & end-to-end pipeline test suite

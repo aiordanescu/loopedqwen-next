@@ -1,0 +1,17 @@
+{
+  "smoke4": 4,
+  "wave1_train334": 334,
+  "wave1_by_effort": {
+    "xhigh": 164,
+    "medium": 70,
+    "low": 50,
+    "direct": 50
+  },
+  "canary_eval110": 110,
+  "canary_by_suite": {
+    "lcb_v6_30": 30,
+    "aime_2025": 30,
+    "gpqa_diamond_30": 30,
+    "humaneval_plus_direct_20": 20
+  }
+}

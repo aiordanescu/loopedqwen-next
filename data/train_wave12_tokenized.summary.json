@@ -1,0 +1,11 @@
+{
+  "wave1_verified": 296,
+  "wave2_verified_dedup": 73,
+  "unique_problems_recovered_in_wave2": 68,
+  "written_sup_rows": 391,
+  "written_val_rows": 44,
+  "skipped_over_24k": 0,
+  "total_tokenized_tokens": 2756245,
+  "eval_hard_suite_final_count": 222,
+  "rlvr_frontier_prompts_count": 163
+}

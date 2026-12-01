@@ -1,0 +1,64 @@
+{
+  "model_api": "Qwen/Qwen3.8-Flash (DeepInfra Stock T=1)",
+  "regraded_math_equivalences": [],
+  "primary_hard_suites": {
+    "lcb_v6_hard80_xhigh": {
+      "passed": 38,
+      "total": 80,
+      "acc": 0.475,
+      "mean_completion_tokens": 9753.6,
+      "cap_hits": 3
+    },
+    "lcb_v6_medium_direct52": {
+      "passed": 29,
+      "total": 52,
+      "acc": 0.5577,
+      "mean_completion_tokens": 1630.0,
+      "cap_hits": 11
+    },
+    "hmmt_feb_2025_xhigh": {
+      "passed": 21,
+      "total": 30,
+      "acc": 0.7,
+      "mean_completion_tokens": 9368.2,
+      "cap_hits": 1
+    },
+    "aime_2026_xhigh": {
+      "passed": 26,
+      "total": 30,
+      "acc": 0.8667,
+      "mean_completion_tokens": 7230.0,
+      "cap_hits": 0
+    }
+  },
+  "canary_and_guard_suites": {
+    "aime_2025_xhigh": {
+      "passed": 26,
+      "total": 30,
+      "acc": 0.8667,
+      "mean_completion_tokens": 6574.4,
+      "cap_hits": 0
+    },
+    "gpqa_diamond_30_xhigh": {
+      "passed": 27,
+      "total": 30,
+      "acc": 0.9,
+      "mean_completion_tokens": 4618.2,
+      "cap_hits": 0
+    },
+    "lcb_v6_medium_canary15_xhigh": {
+      "passed": 13,
+      "total": 15,
+      "acc": 0.8667,
+      "mean_completion_tokens": 6227.7,
+      "cap_hits": 0
+    },
+    "humaneval_plus_direct20": {
+      "passed": 20,
+      "total": 20,
+      "acc": 1.0,
+      "mean_completion_tokens": 157.5,
+      "cap_hits": 0
+    }
+  }
+}

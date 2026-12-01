@@ -367,6 +367,17 @@ def test_chunked_head_ce_kl_bernoulli_stop_vjp_vs_full():
 def test_bptt_gradients_vs_central_finite_differences():
     _, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=42)
     model_ckpt = LoopedQwen4Exp(copy.deepcopy(base_lm), make_tiny_loop_cfg(num_passes=3, grad_checkpoint=True))
+    # Verify Step-0 (exact zero-init!) gate gradients are non-zero under full gradient checkpointing!
+    model_ckpt.train()
+    s0_anc = model_ckpt.produce_boundary_anchor(torch.randint(3, 90, (1, 8), dtype=torch.long))
+    s0_out = model_ckpt.forward_from_anchor(s0_anc, num_passes=3, return_teacher_coda=True)
+    chunked_head_ce_kl_stop(
+        s0_out.last_hidden_state, model_ckpt.lm_head.weight, torch.randint(0, 96, (1, 8)), h_teacher=s0_out.teacher_hidden_state, lam_kl=0.2
+    )["loss"].backward()
+    _, gp_step0, _ = model_ckpt.parameter_groups()
+    assert sum(float(p.grad.abs().sum().item()) for p in gp_step0 if p.grad is not None) > 0.0
+    model_ckpt.zero_grad(set_to_none=True)
+
     # Perturb zero-init gates/lora_b so multi-pass BPTT (`T=3`) carries gradients through every recurrent hop
     torch.manual_seed(123)
     with torch.no_grad():
@@ -753,3 +764,118 @@ def test_selective_fp8_multishard_prelude_suffix_loader(tmp_path: Path):
         suf_out = suf_loop.lm_head(suf_h)
 
     assert torch.allclose(ref_out, suf_out, atol=1e-5, rtol=1e-5), (ref_out - suf_out).abs().max().item()
+
+
+def test_batched_kv_cached_looped_prefill_equals_decode_and_left_pad():
+    """Verify `BatchedLoopedKVGenerator` (`T=3 + LoopCD`) matches uncached `forward` across prefill + decode AND left-padded batches!"""
+    from transformers.cache_utils import DynamicCache
+    from looped_qwen_next.infer_cache import BatchedLoopedKVGenerator
+
+    _, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=202)
+    lcfg = make_tiny_loop_cfg(num_passes=3, grad_checkpoint=False)
+    loop_model = LoopedQwen4Exp(base_lm, lcfg)
+    torch.manual_seed(203)
+    with torch.no_grad():
+        for name, p in loop_model.trainable_named_parameters():
+            if any(k in name for k in ("lora_b", "g_state", "g_mix", "gamma", "dkappa", "pass_delta", "rem_delta")):
+                p.normal_(0, 0.12)
+    loop_model.eval()
+
+    gen = BatchedLoopedKVGenerator(loop_model)
+
+    # 1. Exact prefill (len 9) + 5 cached 1-token decode steps == full 14-token uncached forward at T=3 + LoopCD(0.15)!
+    seq_full = torch.randint(3, 90, (1, 14), dtype=torch.long)
+    with torch.no_grad():
+        ref_logits = loop_model(seq_full, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15)
+
+        b_cache = DynamicCache(config=loop_model.config)
+        e_caches = [DynamicCache(config=loop_model.config) for _ in range(2)]
+        cs_hist = {}
+
+        pref_logits = gen.step_cached(
+            seq_full[:, :9],
+            torch.arange(9).unsqueeze(0),
+            b_cache,
+            e_caches,
+            cs_hist,
+            num_passes=3,
+            apply_loop_cd=True,
+            loop_cd_omega=0.15,
+            return_all_logits=True,
+        )
+        dec_steps = [pref_logits]
+        for t in range(9, 14):
+            step_l = gen.step_cached(
+                seq_full[:, t : t + 1],
+                torch.tensor([[t]], dtype=torch.long),
+                b_cache,
+                e_caches,
+                cs_hist,
+                num_passes=3,
+                apply_loop_cd=True,
+                loop_cd_omega=0.15,
+                return_all_logits=False,
+            )
+            dec_steps.append(step_l)
+        cached_logits = torch.cat(dec_steps, dim=1)
+
+    assert torch.allclose(ref_logits, cached_logits, atol=1e-4, rtol=1e-4), (ref_logits - cached_logits).abs().max().item()
+
+    # 2. Left-padded variable-length batch (`len=7` and `len=13`, crossing 4-token QSA block grids!)
+    #    must match standalone greedy `generate_batch` token-for-token!
+    p_short = torch.randint(3, 90, (7,), dtype=torch.long).tolist()
+    p_long = torch.randint(3, 90, (13,), dtype=torch.long).tolist()
+
+    out_solo_0 = gen.generate_batch([p_short], num_passes=3, loop_cd_omega=0.15, max_new_tokens=6, temperature=0.0, stop_token_ids=())
+    out_solo_1 = gen.generate_batch([p_long], num_passes=3, loop_cd_omega=0.15, max_new_tokens=6, temperature=0.0, stop_token_ids=())
+    out_batched = gen.generate_batch([p_short, p_long], num_passes=3, loop_cd_omega=0.15, max_new_tokens=6, temperature=0.0, stop_token_ids=())
+
+    assert out_batched[0].token_ids == out_solo_0[0].token_ids, (out_batched[0].token_ids, out_solo_0[0].token_ids)
+    assert out_batched[1].token_ids == out_solo_1[0].token_ids, (out_batched[1].token_ids, out_solo_1[0].token_ids)
+
+
+def test_eval_and_rlvr_pipeline_end_to_end_smoke(tmp_path: Path):
+    """Verify `evaluate_on_loaded_generator`, `run_rlvr_on_loaded_actor`, and `run_blackwell_eval_and_rlvr_daemon` imports & execution!"""
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    if str(root / "scripts") not in sys.path:
+        sys.path.insert(0, str(root / "scripts"))
+
+    import run_blackwell_eval_and_rlvr_daemon  # noqa: F401
+    from eval_vllm_paired import evaluate_on_loaded_generator
+    from looped_qwen_next.infer_cache import BatchedLoopedKVGenerator
+    from train_fp8_rlvr import run_rlvr_on_loaded_actor
+
+    class _DummyTok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **kw):
+            return msgs[-1]["content"]
+
+        def encode(self, txt, add_special_tokens=False):
+            return [3 + (ord(c) % 80) for c in txt[:8]] or [4, 5, 6]
+
+        def decode(self, ids, skip_special_tokens=False):
+            good = bool(ids and (ids[-1] % 2 == 0))
+            ans = "\\boxed{42}" if good else "\\boxed{0}"
+            return f"<think>step by step reasoning here</think>\n\n{ans}"
+
+    _, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=303)
+    actor = LoopedQwen4Exp(base_lm, make_tiny_loop_cfg(num_passes=3, grad_checkpoint=True)).eval()
+    gen = BatchedLoopedKVGenerator(actor)
+    tok = _DummyTok()
+
+    items = [
+        {"id": "i1", "suite": "lcb_v6_medium_direct52", "qwen_effort": "direct", "prompt": "hi", "verify_type": "aime", "gold_answer": "42", "stock_t1_passed": False},
+        {"id": "i2", "suite": "aime_2026", "qwen_effort": "xhigh", "prompt": "solve", "verify_type": "aime", "gold_answer": "42", "stock_t1_passed": True},
+    ]
+    rep = evaluate_on_loaded_generator(
+        gen, tok, items, [("t2", 2, 0.0)], tmp_path / "eval_out", max_tokens_direct=4, max_tokens_xhigh=4
+    )
+    assert "t2" in rep["arms"]
+
+    ckpt_out = run_rlvr_on_loaded_actor(
+        actor, gen, tok, items, tmp_path / "rlvr_out", steps=1, prompts_per_step=1, group_t3=2, group_t1=1, max_gen_tokens=4, max_seq_len=16
+    )
+    assert ckpt_out.exists()
+
+

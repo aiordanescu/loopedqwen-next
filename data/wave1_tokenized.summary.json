@@ -1,0 +1,12 @@
+{
+  "raw_total": 334,
+  "verified_passed": 296,
+  "written_sup": 257,
+  "written_val": 39,
+  "total_tokens": 1630906,
+  "special_token_ids": {
+    "think_start": 248068,
+    "think_end": 248069,
+    "im_end": 248046
+  }
+}

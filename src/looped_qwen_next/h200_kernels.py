@@ -64,20 +64,23 @@ class QSASelection:
     num_complete_blocks: int
     compress_ratio: int
     doc_ids: Optional[torch.Tensor] = None  # [B, S] int32 when packed
+    pad_lens: Optional[torch.Tensor] = None  # [B] int64 left-pad lengths for batched generation
 
 
+@torch.no_grad()
 def vectorized_qsa_indexer_forward(
     indexer: nn.Module,
     hidden_states: torch.Tensor,  # [B, S, D]
     position_embeddings: Tuple[torch.Tensor, torch.Tensor],  # (cos [B, S_kv, rot], sin [B, S_kv, rot])
     *,
     doc_ids: Optional[torch.Tensor] = None,  # [B, S] int32 (each doc start % compress_ratio == 0!)
+    pad_lens: Optional[torch.Tensor] = None,  # [B] int64 left-padding offsets (0 when unpadded)
     cache=None,
 ) -> QSASelection:
     """Zero-loop, zero-host-sync replacement for `Qwen4ExpTextQSAIndexer.forward`.
 
-    Matches `modeling_qwen4_exp.py` lines 716-791 mathematically bit-for-bit on causal
-    (and 4-token-aligned packed multi-doc) sequences.
+    Matches `modeling_qwen4_exp.py` lines 716-791 mathematically bit-for-bit on causal,
+    left-padded batched, and 4-token-aligned packed multi-doc sequences.
     """
     batch_size, seq_len, _ = hidden_states.shape
     cr = int(indexer.compress_ratio)
@@ -102,62 +105,93 @@ def vectorized_qsa_indexer_forward(
 
     kv_len = raw_keys.shape[1]
     q_offset = kv_len - seq_len
-    num_blocks = kv_len // cr
+    has_left_pad = pad_lens is not None and bool((pad_lens > 0).any().item())
+    if not has_left_pad:
+        pad_lens = None
+        num_blocks = kv_len // cr
+    else:
+        pad_lens = pad_lens.to(device=hidden_states.device, dtype=torch.long)
+        min_pad = int(pad_lens.min().item())
+        num_blocks = max(0, (kv_len - min_pad) // cr)
 
     if num_blocks == 0:
         empty = torch.empty((batch_size, seq_len, 0), dtype=torch.long, device=hidden_states.device)
-        return QSASelection(selected_blocks=empty, num_complete_blocks=0, compress_ratio=cr, doc_ids=doc_ids)
+        return QSASelection(
+            selected_blocks=empty, num_complete_blocks=0, compress_ratio=cr, doc_ids=doc_ids, pad_lens=pad_lens
+        )
 
-    # Pool all complete 4-token blocks ONCE across the sequence: [B, num_blocks, cr, head_dim]
-    blk_keys = raw_keys[:, : num_blocks * cr, :].reshape(batch_size, num_blocks, cr, head_dim)
-    pooled = blk_keys.float().mean(dim=2).to(raw_keys.dtype)  # [B, num_blocks, head_dim]
-    pooled = indexer.k_layernorm(pooled)
+    if pad_lens is None:
+        # Pool all complete 4-token blocks ONCE across the sequence: [B, num_blocks, cr, head_dim]
+        blk_keys = raw_keys[:, : num_blocks * cr, :].reshape(batch_size, num_blocks, cr, head_dim)
+        pooled = blk_keys.float().mean(dim=2).to(raw_keys.dtype)  # [B, num_blocks, head_dim]
+        pooled = indexer.k_layernorm(pooled)
 
-    blk_cos = full_cos[:, : num_blocks * cr : cr, :]  # [B, num_blocks, rot]
-    blk_sin = full_sin[:, : num_blocks * cr : cr, :]
-    block_key_states = _apply_partial_rope(pooled.unsqueeze(2), blk_cos, blk_sin, unsqueeze_dim=2).squeeze(2)
-
-    # Score queries against all complete blocks:
-    # q: [B, S, H_idx, D_idx], block_key_states: [B, num_blocks, D_idx]
-    # scores_h: [B, S, H_idx, num_blocks] -> relu().sum(dim=2) / sqrt(D_idx) -> [B, S, num_blocks]
-    scores_h = torch.einsum("bshd,bkd->bshk", q.float(), block_key_states.float())
-    scores = F.relu(scores_h).sum(dim=2) * (1.0 / math.sqrt(head_dim))
-
-    q_abs = torch.arange(q_offset, q_offset + seq_len, device=hidden_states.device)  # [S]
-    q_complete_blocks = q_abs // cr  # [S]: complete blocks strictly inside [0 .. q_abs] (since block b spans [4b..4b+3] <= q_abs iff 4b+3 <= q_abs iff b < (q_abs + 1)//4!)
-    # WAIT: check exact `modeling_qwen4_exp.py` L750!
-    # In `modeling_qwen4_exp.py`:
-    # `local_visible_indices` at `query_idx` (for causal mask `k <= q_abs`) has length `q_abs + 1` (`0, 1, ..., q_abs`).
-    # `num_complete_blocks = local_visible_indices.shape[-1] // cr = (q_abs + 1) // cr`!
-    # E.g. at q_abs = 3 (`0,1,2,3` -> 4 visible tokens!), `num_complete_blocks = 4 // 4 = 1` (block 0 is complete!).
-    # If packed with 4-token-aligned `doc_ids`, `local_visible_indices` starts at `doc_start` (a multiple of 4!),
-    # so visible count is `(q_abs - doc_start + 1)`, and complete blocks are `[doc_start//4 .. (q_abs + 1)//4 - 1]`!
-    max_blk_excl = (q_abs + 1) // cr  # [S]
-    blk_idx = torch.arange(num_blocks, device=hidden_states.device)  # [num_blocks]
-    valid_blk = blk_idx.view(1, 1, num_blocks) < max_blk_excl.view(1, seq_len, 1)  # [1, S, num_blocks]
-
-    if doc_ids is not None:
-        # Each sub-document starts at a multiple of `cr`, so all `cr` tokens in block `b` share `blk_doc_id`.
-        blk_doc = doc_ids[:, : num_blocks * cr : cr]  # [B, num_blocks]
-        q_doc = doc_ids[:, -seq_len:]  # [B, S]
-        valid_blk = valid_blk & (blk_doc.unsqueeze(1) == q_doc.unsqueeze(2))
+        blk_cos = full_cos[:, : num_blocks * cr : cr, :]  # [B, num_blocks, rot]
+        blk_sin = full_sin[:, : num_blocks * cr : cr, :]
+        block_key_states = _apply_partial_rope(pooled.unsqueeze(2), blk_cos, blk_sin, unsqueeze_dim=2).squeeze(2)
+    else:
+        # Per-sequence 4-token blocks starting at `pad_lens[b]` (matching `modeling_qwen4_exp.py` L747-766!)
+        blk_arange = torch.arange(num_blocks, device=hidden_states.device, dtype=torch.long)
+        r_arange = torch.arange(cr, device=hidden_states.device, dtype=torch.long)
+        tok_pos = pad_lens[:, None, None] + blk_arange[None, :, None] * cr + r_arange[None, None, :]
+        safe_pos = tok_pos.clamp(max=kv_len - 1).reshape(batch_size, num_blocks * cr)
+        blk_keys = raw_keys.gather(1, safe_pos.unsqueeze(-1).expand(-1, -1, head_dim)).reshape(
+            batch_size, num_blocks, cr, head_dim
+        )
+        pooled = indexer.k_layernorm(blk_keys.float().mean(dim=2).to(raw_keys.dtype))
+        grp_starts = (pad_lens[:, None] + blk_arange[None, :] * cr).clamp(max=kv_len - 1)
+        rot_dim = full_cos.shape[-1]
+        blk_cos = full_cos.gather(1, grp_starts.unsqueeze(-1).expand(-1, -1, rot_dim))
+        blk_sin = full_sin.gather(1, grp_starts.unsqueeze(-1).expand(-1, -1, rot_dim))
+        block_key_states = _apply_partial_rope(pooled.unsqueeze(2), blk_cos, blk_sin, unsqueeze_dim=2).squeeze(2)
 
     k_take = min(block_topk, num_blocks)
-    masked_scores = scores.masked_fill(~valid_blk, float("-inf"))
-    top_vals, top_blk = torch.topk(masked_scores, k=k_take, dim=-1)
-    selected_blocks = torch.where(torch.isfinite(top_vals), top_blk, torch.full_like(top_blk, -1))
+    blk_idx = torch.arange(num_blocks, device=hidden_states.device)  # [num_blocks]
+    blk_doc = doc_ids[:, : num_blocks * cr : cr] if doc_ids is not None else None
+
+    # Tile over query positions (`q_tile = 2048`) so `[B, q_tile, H_idx, num_blocks]` uses `< 100 MiB` instead of `4.5 GiB`!
+    q_tile = 2048
+    sel_chunks = []
+    bf_f32 = block_key_states.float()
+    scale_idx = 1.0 / math.sqrt(head_dim)
+    for s0 in range(0, seq_len, q_tile):
+        s1 = min(s0 + q_tile, seq_len)
+        sc_len = s1 - s0
+        scores_h = torch.einsum("bshd,bkd->bshk", q[:, s0:s1].float(), bf_f32)
+        scores_c = F.relu(scores_h).sum(dim=2) * scale_idx  # [B, sc_len, num_blocks]
+        del scores_h
+
+        q_abs_c = torch.arange(q_offset + s0, q_offset + s1, device=hidden_states.device)
+        if pad_lens is None:
+            max_blk_excl = (q_abs_c + 1) // cr
+            valid_blk = blk_idx.view(1, 1, num_blocks) < max_blk_excl.view(1, sc_len, 1)
+        else:
+            vis_cnt = (q_abs_c.view(1, sc_len) - pad_lens.view(batch_size, 1) + 1).clamp_min(0)
+            max_blk_excl = vis_cnt // cr
+            valid_blk = blk_idx.view(1, 1, num_blocks) < max_blk_excl.unsqueeze(-1)
+
+        if blk_doc is not None:
+            q_doc_c = doc_ids[:, -seq_len + s0 : (-seq_len + s1) if (-seq_len + s1) != 0 else None]
+            valid_blk = valid_blk & (blk_doc.unsqueeze(1) == q_doc_c.unsqueeze(2))
+
+        masked_c = scores_c.masked_fill(~valid_blk, float("-inf"))
+        top_vals, top_blk = torch.topk(masked_c, k=k_take, dim=-1)
+        sel_chunks.append(torch.where(torch.isfinite(top_vals), top_blk, torch.full_like(top_blk, -1)))
+
+    selected_blocks = sel_chunks[0] if len(sel_chunks) == 1 else torch.cat(sel_chunks, dim=1)
     return QSASelection(
         selected_blocks=selected_blocks,
         num_complete_blocks=num_blocks,
         compress_ratio=cr,
         doc_ids=doc_ids,
+        pad_lens=pad_lens,
     )
 
 
 def qsa_selection_to_bool_mask(
     sel: QSASelection, seq_len: int, kv_len: int, device: torch.device
 ) -> torch.Tensor:
-    """Materialize `[B, 1, S, kv_len]` boolean mask (exact match to `Qwen4ExpTextQSAIndexer` for `S <= 4096` & parity tests)."""
+    """Materialize `[B, 1, S, kv_len]` boolean mask (exact match to `Qwen4ExpTextQSAIndexer` for `S <= 2560` & parity tests)."""
     bsz = sel.selected_blocks.shape[0]
     cr = sel.compress_ratio
     q_offset = kv_len - seq_len
@@ -167,22 +201,36 @@ def qsa_selection_to_bool_mask(
 
     if sel.selected_blocks.shape[-1] > 0:
         offsets = torch.arange(cr, device=device).view(1, 1, 1, cr)
-        tok_idx = sel.selected_blocks.unsqueeze(-1) * cr + offsets  # [B, S, K, cr]
-        tok_idx = torch.where(sel.selected_blocks.unsqueeze(-1) >= 0, tok_idx, kv_len)
+        base_off = 0 if sel.pad_lens is None else sel.pad_lens.view(bsz, 1, 1, 1)
+        tok_idx = base_off + sel.selected_blocks.unsqueeze(-1) * cr + offsets  # [B, S, K, cr]
+        tok_idx = torch.where(sel.selected_blocks.unsqueeze(-1) >= 0, tok_idx.clamp(max=kv_len), kv_len)
         mask.scatter_(-1, tok_idx.flatten(-2), True)
 
-    # Add tail tokens `[((q_abs + 1) // cr) * cr .. q_abs]` (at most `cr - 1 = 3` tokens per query)
-    tail_start = ((q_abs + 1) // cr) * cr  # [S]
+    if sel.pad_lens is None:
+        tail_start = (((q_abs + 1) // cr) * cr).view(1, seq_len).expand(bsz, seq_len)
+        is_pad_q = None
+    else:
+        vis_cnt = (q_abs.view(1, seq_len) - sel.pad_lens.view(bsz, 1) + 1).clamp_min(0)
+        tail_start = sel.pad_lens.view(bsz, 1) + (vis_cnt // cr) * cr
+        is_pad_q = q_abs.view(1, seq_len) < sel.pad_lens.view(bsz, 1)
+
     for r in range(cr - 1):
-        t_pos = tail_start + r  # [S]
-        in_tail = (t_pos <= q_abs).view(1, seq_len).expand(bsz, seq_len)
+        t_pos = tail_start + r  # [B, S]
+        in_tail = t_pos <= q_abs.view(1, seq_len)
+        if is_pad_q is not None:
+            in_tail = in_tail & (~is_pad_q)
         if sel.doc_ids is not None:
-            safe_pos = t_pos.clamp(max=kv_len - 1).view(1, seq_len).expand(bsz, seq_len)
+            safe_pos = t_pos.clamp(max=kv_len - 1)
             t_doc = sel.doc_ids.gather(1, safe_pos)
             q_doc = sel.doc_ids[:, -seq_len:]
             in_tail = in_tail & (t_doc == q_doc)
-        scatter_pos = torch.where(in_tail, t_pos.view(1, seq_len).expand(bsz, seq_len), kv_len)
+        scatter_pos = torch.where(in_tail, t_pos.clamp(max=kv_len), kv_len)
         mask.scatter_(-1, scatter_pos.unsqueeze(-1), True)
+
+    if is_pad_q is not None:
+        # Ensure left-padding queries never have an all-False row in SDPA (prevents 0 * NaN = NaN!)
+        self_pos = torch.where(is_pad_q, q_abs.view(1, seq_len).expand(bsz, seq_len), kv_len)
+        mask.scatter_(-1, self_pos.unsqueeze(-1), True)
 
     return mask[..., :kv_len].unsqueeze(1)
 
@@ -195,11 +243,14 @@ def block_sparse_qsa_attention(
     scaling: float,
     *,
     q_chunk_size: int = 0,
-    dense_threshold: int = 2560,
+    dense_threshold: int = 512,
 ) -> torch.Tensor:
-    """Compute QSA attention `[B, S, Hq, Dh]` in `O(S * budget)` memory & FLOPs without dense `S^2` allocation."""
+    """Compute QSA attention `[B, S, Hq, Dh]` in `O(S * budget)` FLOPs and `< 2 GiB` peak VRAM
+    via per-chunk checkpointed `index_select` sparse block-gather (`4 MB` index at `16k`!).
+    """
+    needs_grad = bool(torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad))
     if q_chunk_size <= 0:
-        q_chunk_size = 1024 if query.is_cuda else 256
+        q_chunk_size = 256 if needs_grad else (512 if query.is_cuda else 256)
     bsz, h_q, seq_len, head_dim = query.shape
     h_kv = key.shape[1]
     kv_len = key.shape[2]
@@ -207,11 +258,16 @@ def block_sparse_qsa_attention(
 
     if kv_len <= dense_threshold:
         bool_mask = qsa_selection_to_bool_mask(sel, seq_len, kv_len, query.device)
-        k_exp = key.repeat_interleave(n_rep, dim=1) if n_rep > 1 else key
-        v_exp = value.repeat_interleave(n_rep, dim=1) if n_rep > 1 else value
-        out = F.scaled_dot_product_attention(
-            query, k_exp, v_exp, attn_mask=bool_mask, dropout_p=0.0, scale=scaling
-        )
+        try:
+            out = F.scaled_dot_product_attention(
+                query, key, value, attn_mask=bool_mask, dropout_p=0.0, scale=scaling, enable_gqa=(n_rep > 1)
+            )
+        except TypeError:
+            k_exp = key.repeat_interleave(n_rep, dim=1) if n_rep > 1 else key
+            v_exp = value.repeat_interleave(n_rep, dim=1) if n_rep > 1 else value
+            out = F.scaled_dot_product_attention(
+                query, k_exp, v_exp, attn_mask=bool_mask, dropout_p=0.0, scale=scaling
+            )
         return out.transpose(1, 2).contiguous()
 
     # Long-sequence `O(S * budget)` block-gather path (`S > 2,560`, e.g. `24,576`):
@@ -233,41 +289,71 @@ def block_sparse_qsa_attention(
         q_abs = torch.arange(q_offset + q0, q_offset + q1, device=query.device)  # [qc]
 
         sb = sel.selected_blocks[:, q0:q1, :]  # [B, qc, K_sel]
-        blk_tok = sb.unsqueeze(-1) * cr + offsets  # [B, qc, K_sel, cr]
+        base_off = 0 if sel.pad_lens is None else sel.pad_lens.view(bsz, 1, 1, 1)
+        blk_tok = base_off + sb.unsqueeze(-1) * cr + offsets  # [B, qc, K_sel, cr]
         blk_valid = sb.unsqueeze(-1).expand_as(blk_tok) >= 0
-        blk_tok = torch.where(blk_valid, blk_tok, kv_len).flatten(-2)  # [B, qc, K_sel * cr]
+        blk_tok = torch.where(blk_valid, blk_tok.clamp(max=kv_len), kv_len).flatten(-2)  # [B, qc, K_sel * cr]
         blk_valid = blk_valid.flatten(-2)
 
-        tail_start = (((q_abs + 1) // cr) * cr).view(1, qc_len, 1) + tail_r  # [1, qc, cr-1]
-        tail_valid = tail_start <= q_abs.view(1, qc_len, 1)
-        tail_tok = tail_start.expand(bsz, qc_len, cr - 1)
-        tail_valid = tail_valid.expand(bsz, qc_len, cr - 1)
+        if sel.pad_lens is None:
+            tail_start = (((q_abs + 1) // cr) * cr).view(1, qc_len, 1) + tail_r  # [1, qc, cr-1]
+            tail_valid = (tail_start <= q_abs.view(1, qc_len, 1)).expand(bsz, qc_len, cr - 1)
+            tail_tok = tail_start.expand(bsz, qc_len, cr - 1)
+        else:
+            vis_cnt = (q_abs.view(1, qc_len) - sel.pad_lens.view(bsz, 1) + 1).clamp_min(0)
+            tail_base = (sel.pad_lens.view(bsz, 1) + (vis_cnt // cr) * cr).unsqueeze(-1)
+            tail_tok = tail_base + tail_r  # [B, qc, cr-1]
+            is_pad_q = q_abs.view(1, qc_len, 1) < sel.pad_lens.view(bsz, 1, 1)
+            tail_valid = (tail_tok <= q_abs.view(1, qc_len, 1)) & (~is_pad_q)
+            # Keep 1 harmless self-gather slot on left-padding queries so softmax never sees all -inf
+            pad_self = q_abs.view(1, qc_len, 1).expand(bsz, qc_len, 1)
+            tail_tok = torch.cat([tail_tok, pad_self], dim=-1)
+            tail_valid = torch.cat([tail_valid, is_pad_q.expand(bsz, qc_len, 1)], dim=-1)
+
         if sel.doc_ids is not None:
             safe_t = tail_tok.clamp(max=kv_len - 1)
             t_doc = sel.doc_ids.gather(1, safe_t.flatten(1)).reshape_as(safe_t)
             q_doc = sel.doc_ids[:, q_offset + q0 : q_offset + q1].unsqueeze(-1)
             tail_valid = tail_valid & (t_doc == q_doc)
-        tail_tok = torch.where(tail_valid, tail_tok, kv_len)
+        tail_tok = torch.where(tail_valid, tail_tok.clamp(max=kv_len), kv_len)
 
         gather_idx = torch.cat([blk_tok, tail_tok], dim=-1)  # [B, qc, L_sparse]
         valid_mask = torch.cat([blk_valid, tail_valid], dim=-1)  # [B, qc, L_sparse]
         l_sparse = gather_idx.shape[-1]
 
         flat_idx = gather_idx.reshape(bsz, qc_len * l_sparse)  # [B, qc * L_sparse]
-        idx_exp = flat_idx[:, None, :, None].expand(bsz, h_kv, qc_len * l_sparse, head_dim)
-        k_g = k_pad.gather(2, idx_exp).reshape(bsz, h_kv, qc_len, l_sparse, head_dim)
-        v_g = v_pad.gather(2, idx_exp).reshape(bsz, h_kv, qc_len, l_sparse, head_dim)
 
-        # Grouped query attention dot product without materializing `h_q` copies of `k_g, v_g`!
-        # query_c: [B, Hkv, n_rep, qc, Dh]
-        q_c = query[:, :, q0:q1, :].reshape(bsz, h_kv, n_rep, qc_len, head_dim)
-        scores = torch.einsum("bgrms,bgmsd->bgrmd", q_c, k_g.transpose(-1, -2)) * scaling  # wait: check indices!
-        # Let's use unambiguous dim letters: b=batch, g=h_kv, r=n_rep, q=qc_len, l=l_sparse, d=head_dim
-        scores = torch.einsum("bgrqd,bgqld->bgrql", q_c, k_g) * scaling
-        scores = scores.masked_fill(~valid_mask[:, None, None, :, :], float("-inf"))
-        probs = F.softmax(scores.float(), dim=-1).to(query.dtype)
-        out_c = torch.einsum("bgrql,bgqld->bgrqd", probs, v_g)  # [B, Hkv, n_rep, qc, Dh]
-        outputs.append(out_c.reshape(bsz, h_q, qc_len, head_dim).transpose(1, 2))
+        def _sparse_chunk_attn(
+            q_in: torch.Tensor,
+            kp_in: torch.Tensor,
+            vp_in: torch.Tensor,
+            _fidx: torch.Tensor = flat_idx,
+            _vmask: torch.Tensor = valid_mask,
+            _qcl: int = qc_len,
+            _lsp: int = l_sparse,
+        ) -> torch.Tensor:
+            if bsz == 1:
+                f1d = _fidx[0]
+                kg = kp_in.index_select(2, f1d).reshape(1, h_kv, _qcl, _lsp, head_dim)
+                vg = vp_in.index_select(2, f1d).reshape(1, h_kv, _qcl, _lsp, head_dim)
+            else:
+                idx_e = _fidx[:, None, :, None].expand(bsz, h_kv, _qcl * _lsp, head_dim)
+                kg = kp_in.gather(2, idx_e).reshape(bsz, h_kv, _qcl, _lsp, head_dim)
+                vg = vp_in.gather(2, idx_e).reshape(bsz, h_kv, _qcl, _lsp, head_dim)
+            qc = q_in.reshape(bsz, h_kv, n_rep, _qcl, head_dim)
+            sc = torch.einsum("bgrqd,bgqld->bgrql", qc, kg) * scaling
+            sc = sc.masked_fill(~_vmask[:, None, None, :, :], float("-inf"))
+            pr = F.softmax(sc.float(), dim=-1).to(q_in.dtype)
+            oc = torch.einsum("bgrql,bgqld->bgrqd", pr, vg)
+            return oc.reshape(bsz, h_q, _qcl, head_dim).transpose(1, 2)
+
+        q_slice = query[:, :, q0:q1, :]
+        if needs_grad:
+            from torch.utils.checkpoint import checkpoint as _grad_ckpt
+
+            outputs.append(_grad_ckpt(_sparse_chunk_attn, q_slice, k_pad, v_pad, use_reentrant=False))
+        else:
+            outputs.append(_sparse_chunk_attn(q_slice, k_pad, v_pad))
 
     return torch.cat(outputs, dim=1).contiguous()
 
@@ -280,11 +366,12 @@ def patched_qwen4_attention_forward(
     cache=None,
     *,
     doc_ids: Optional[torch.Tensor] = None,
+    pad_lens: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> Tuple[torch.Tensor, None]:
     """Drop-in fast forward for `Qwen4ExpTextAttention` using sync-free QSA + block-sparse attention."""
     sel = vectorized_qsa_indexer_forward(
-        attn_mod.indexer, hidden_states, position_embeddings, doc_ids=doc_ids, cache=cache
+        attn_mod.indexer, hidden_states, position_embeddings, doc_ids=doc_ids, pad_lens=pad_lens, cache=cache
     )
 
     seq_len = hidden_states.shape[1]
@@ -446,14 +533,15 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
         inter_dim = two_i // 2
 
         flat_exp = selected_experts.reshape(-1)  # [T_tok * K_top]
-        perm = torch.argsort(flat_exp, stable=False)
+        perm = torch.argsort(flat_exp, stable=True)
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
         sorted_tok_idx = perm // top_k
         sorted_k_idx = perm % top_k
         x_sorted = hidden_states.index_select(0, sorted_tok_idx).to(work_dtype)  # [M_tot, H]
         w_sorted = routing_weights[sorted_tok_idx, sorted_k_idx].to(work_dtype)  # [M_tot]
 
-        hist_dtype = torch.float32 if hidden_states.device.type in ("cpu", "mps") else torch.int32
-        counts = torch.histc(flat_exp.to(hist_dtype), bins=num_experts, min=0, max=num_experts - 1).to(torch.int32)
+        counts = torch.bincount(flat_exp.to(torch.int64), minlength=num_experts).to(torch.int32)
         end_offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
         start_offsets = end_offsets - counts
 
@@ -534,14 +622,15 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
                 )
                 unweighted_out[s0:s1] = F.linear(mid, w_dn)
 
-        weighted = unweighted_out * w_sorted.unsqueeze(-1)
-        out = torch.zeros((num_tokens, hidden_dim), dtype=work_dtype, device=hidden_states.device)
-        out.index_add_(0, sorted_tok_idx, weighted)
+        # Deterministic FP32 K-expert reduction via `inv_perm` (zero non-deterministic BF16 CUDA `atomicAdd`!)
+        weighted_f32 = unweighted_out.float() * w_sorted.float().unsqueeze(-1)
+        out = weighted_f32.index_select(0, inv_perm).view(num_tokens, top_k, hidden_dim).sum(dim=1).to(orig_dtype)
 
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(
                 sorted_tok_idx,
                 sorted_k_idx,
+                inv_perm,
                 w_sorted,
                 counts,
                 start_offsets,
@@ -559,13 +648,14 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
             ctx.orig_dtype = orig_dtype
             ctx.work_dtype = work_dtype
 
-        return out.to(orig_dtype)
+        return out
 
     @staticmethod
     def backward(ctx, d_out: torch.Tensor):
         (
             sorted_tok_idx,
             sorted_k_idx,
+            inv_perm,
             w_sorted,
             counts,
             start_offsets,
@@ -682,9 +772,7 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
                     )
                     dx_sorted[s0:s1] = d_gu @ w_gu
 
-            dx = torch.zeros((ctx.num_tokens, hidden_dim), dtype=work_dtype, device=d_out.device)
-            dx.index_add_(0, sorted_tok_idx, dx_sorted)
-            dx = dx.to(orig_dtype)
+            dx = dx_sorted.float().index_select(0, inv_perm).view(ctx.num_tokens, ctx.top_k, hidden_dim).sum(dim=1).to(orig_dtype)
 
         return dx, d_routing, None, None, None, None, None, None
 

@@ -44,6 +44,16 @@ QWEN4_EFFORT_INSTRUCTIONS = {
     "direct": "",
 }
 
+
+def build_messages(prompt: str, effort: str = "xhigh") -> List[Dict[str, str]]:
+    """Build chat messages list for `qwen4_exp` (`chat_template.jinja` or OpenAI API)."""
+    msgs: List[Dict[str, str]] = []
+    sys_instr = QWEN4_EFFORT_INSTRUCTIONS.get(str(effort), "")
+    if sys_instr:
+        msgs.append({"role": "system", "content": sys_instr})
+    msgs.append({"role": "user", "content": prompt})
+    return msgs
+
 CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_TAG_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
 BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")

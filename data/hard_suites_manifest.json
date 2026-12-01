@@ -1,0 +1,13 @@
+{
+  "hard_eval_new_calls": 177,
+  "hard_eval_by_suite": {
+    "lcb_v6_hard80": 65,
+    "lcb_v6_medium_direct52": 52,
+    "hmmt_feb_2025": 30,
+    "aime_2026": 30
+  },
+  "total_lcb_v6_hard_with_canary": 80,
+  "wave1_failed_problems_retried_x3": 38,
+  "disjoint_lcb_v5_hard_problems_x2": 11,
+  "hard_wave2_train_total_calls": 136
+}

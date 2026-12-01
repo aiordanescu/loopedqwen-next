@@ -35,12 +35,34 @@ from .loop_math import (
 )
 
 try:
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk_gated_delta_rule
+    import os as _os
+
+    if _os.environ.get("LOOPED_DISABLE_FLA", "0") == "1":
+        raise ImportError("Disabled via LOOPED_DISABLE_FLA=1")
+    from fla.ops.gated_delta_rule import (
+        chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
+        fused_recurrent_gated_delta_rule as fla_fused_recurrent_gated_delta_rule,
+    )
 
     HAS_FLA = True
 except Exception:
     fla_chunk_gated_delta_rule = None
+    fla_fused_recurrent_gated_delta_rule = None
     HAS_FLA = False
+
+
+def _eager_rmsnorm_gated(norm_mod: nn.Module, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Exact eager `Qwen4ExpTextRMSNormGated` forward avoiding `fla` `NB: tl.constexpr` recompilations."""
+    from transformers.activations import ACT2FN
+
+    input_dtype = hidden_states.dtype
+    hs = hidden_states.to(torch.float32)
+    eps = float(getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", 1e-6)))
+    hs = hs * torch.rsqrt(hs.pow(2).mean(-1, keepdim=True) + eps)
+    hs = norm_mod.weight * hs.to(input_dtype)
+    act_name = getattr(norm_mod, "activation", "silu")
+    hs = hs * ACT2FN[act_name](gate.to(torch.float32))
+    return hs.to(input_dtype)
 
 
 GDN_LORA_SITES = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
@@ -147,15 +169,24 @@ def _gdn_forward_varlen_safe(
     g = -gdn.A_log.float().exp() * F.softplus(a.float() + gdn.dt_bias.float())
 
     if HAS_FLA and query.is_cuda:
+        # Normalize Q/K in eager FP32 before GVA repeat (3x fewer heads) and pass `use_qk_l2norm_in_kernel=False`
+        # so `fla==0.4.0`'s `l2norm_fwd_kernel` (`T: tl.constexpr`) never recompiles on variable-length sequences!
+        qf = query.float()
+        kf = key.float()
+        q_norm = (qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6)).to(query.dtype)
+        k_norm = (kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)).to(key.dtype)
+        n_rep_gva = gdn.num_v_heads // gdn.num_k_heads
+        q_fla = q_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else q_norm
+        k_fla = k_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else k_norm
         core_attn_out, _ = fla_chunk_gated_delta_rule(
-            query,
-            key,
+            q_fla,
+            k_fla,
             value,
             g=g,
             beta=beta,
             initial_state=None,
             output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens if has_multi_segments else None,
         )
     elif not has_multi_segments:
@@ -188,7 +219,7 @@ def _gdn_forward_varlen_safe(
             out_parts.append(seg_out)
         core_attn_out = torch.cat(out_parts, dim=1)
 
-    core_attn_out = gdn.norm(core_attn_out.reshape(-1, gdn.head_v_dim), z.reshape(-1, gdn.head_v_dim))
+    core_attn_out = _eager_rmsnorm_gated(gdn.norm, core_attn_out.reshape(-1, gdn.head_v_dim), z.reshape(-1, gdn.head_v_dim))
     core_attn_out = core_attn_out.reshape(bsz, seq_len, -1)
     return gdn.out_proj(core_attn_out)
 
@@ -460,7 +491,7 @@ class LoopedQwen4Exp(nn.Module):
         record_topk_into: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
         layer = self.text_model.layers[lid]
-        if not use_ckpt or record_topk_into is not None:
+        if not use_ckpt:
             if is_core_extra:
                 self._set_core_lora_state(True, p_eff, r_eff)
             return self._run_single_layer(
@@ -475,13 +506,21 @@ class LoopedQwen4Exp(nn.Module):
 
         # Under gradient checkpointing, re-bind `(p_eff, r_eff)` inside the checkpointed closure
         # so backward recomputation sees the exact pass context of pass `p`!
+        # Guard `len(record_topk_into) == 0` so backward recomputation never double-appends or disables checkpointing!
         def _ckpt_fn(h_in: torch.Tensor) -> torch.Tensor:
             if is_core_extra:
                 self._set_core_lora_state(True, p_eff, r_eff)
             else:
                 self._set_coda_lora_state(True)
+            rec_target = record_topk_into if (record_topk_into is not None and len(record_topk_into) == 0) else None
             return self._run_single_layer(
-                layer, h_in, pos_emb, doc_ids=doc_ids, cu_seqlens=cu_seqlens, conv_mask=conv_mask
+                layer,
+                h_in,
+                pos_emb,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                conv_mask=conv_mask,
+                record_topk_into=rec_target,
             )
 
         return grad_checkpoint(_ckpt_fn, stream_h, use_reentrant=False)
@@ -619,14 +658,30 @@ class LoopedQwen4Exp(nn.Module):
                     last_pass_topk = []
 
             p_eff, r_eff = self.loop_cfg.pass_indices(p, T)
-            x_p = self.workspace_entry(
-                anchor_h.detach(),
-                s_prev,
-                p_eff,
-                r_eff,
-                zero_gates=zero_gates,
-                anchor_only=anchor_only,
-            )
+            anc_det = anchor_h.detach()
+            if use_ckpt:
+                x_p = grad_checkpoint(
+                    lambda a_in, s_in, _pe=p_eff, _re=r_eff: self.workspace_entry(
+                        a_in,
+                        s_in,
+                        _pe,
+                        _re,
+                        zero_gates=zero_gates,
+                        anchor_only=anchor_only,
+                    ),
+                    anc_det,
+                    s_prev,
+                    use_reentrant=False,
+                )
+            else:
+                x_p = self.workspace_entry(
+                    anc_det,
+                    s_prev,
+                    p_eff,
+                    r_eff,
+                    zero_gates=zero_gates,
+                    anchor_only=anchor_only,
+                )
 
             next_mixer_taps: Dict[int, torch.Tensor] = {}
             h_cur = x_p
@@ -636,14 +691,30 @@ class LoopedQwen4Exp(nn.Module):
                     if p < T - 1:
                         # Store pre-layer state of pass `p` for pass `p + 1`'s mixer
                         next_mixer_taps[lid] = h_cur
-                    h_cur = self.cross_pass_mixers[str(lid)](
-                        h_cur,
-                        m_prev,
-                        p_eff,
-                        r_eff,
-                        zero_gates=zero_gates,
-                        anchor_only=anchor_only,
-                    )
+                    mix_mod = self.cross_pass_mixers[str(lid)]
+                    if use_ckpt:
+                        h_cur = grad_checkpoint(
+                            lambda x_in, m_in, _mm=mix_mod, _pe=p_eff, _re=r_eff: _mm(
+                                x_in,
+                                m_in,
+                                _pe,
+                                _re,
+                                zero_gates=zero_gates,
+                                anchor_only=anchor_only,
+                            ),
+                            h_cur,
+                            m_prev,
+                            use_reentrant=False,
+                        )
+                    else:
+                        h_cur = mix_mod(
+                            h_cur,
+                            m_prev,
+                            p_eff,
+                            r_eff,
+                            zero_gates=zero_gates,
+                            anchor_only=anchor_only,
+                        )
                 h_cur = self._run_layer_maybe_ckpt(
                     lid,
                     h_cur,

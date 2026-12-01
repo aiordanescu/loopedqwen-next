@@ -298,8 +298,11 @@ class ShardedFP8Embedding( torch.nn.Module ):
         )
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        rows = self.weight[input_ids]
-        return (rows.float() * self.weight_scale.float()).to(self.out_dtype)
+        orig_dev = input_ids.device
+        idx = input_ids if orig_dev == self.weight.device else input_ids.to(self.weight.device)
+        rows = self.weight[idx]
+        out = (rows.float() * self.weight_scale.float()).to(self.out_dtype)
+        return out if out.device == orig_dev else out.to(orig_dev, non_blocking=True)
 
 
 class SelectiveQwen4ExpCausalLM(torch.nn.Module):

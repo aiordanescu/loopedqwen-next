@@ -18,7 +18,7 @@ SUP="${SUP:-${REPO}/../cloud_supervisor}"
 MY_CLOUD="$REPO/cloud"
 RUNS_LOCAL="$REPO/runs/sft_loop_v1"
 NAME="${1:-loop-qwen4next-sft}"
-CAP_MIN="${CAP_MIN:-110}"
+CAP_MIN="${CAP_MIN:-180}"
 POLL_S="${POLL_S:-20}"
 STALL_MIN="${STALL_MIN:-15}"
 STATUS_EVERY_S="${STATUS_EVERY_S:-240}"
@@ -36,30 +36,44 @@ case "$NAME" in
 esac
 
 export SUP_DIR="$SUP"
-export IMAGE="${IMAGE:-runpod/pytorch:2.2.0-cu1300-torch290-ubuntu2404}"
-# Prefer 1x H200 (141 GB, $3.59/h Community, pins 100% of suffix in VRAM); auto-falls back to H100 NVL (94 GB, $2.59/h Community)
-# or RTX PRO 6000 Blackwell (96 GB, $2.69/h) using `--pin-layers auto` (`16-31` in VRAM) if H200 1-GPU quota is busy!
-export GPUS="${GPUS:-NVIDIA H200,NVIDIA H100 NVL,NVIDIA RTX PRO 6000 Blackwell Server Edition}"
+export IMAGE="${IMAGE:-runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404}"
+# Prefer 1x H200 (141 GB, $3.59/h Community, pins 100% of suffix in VRAM); auto-falls back to RTX PRO 6000 Blackwell (96 GB)
+# or H100 NVL (94 GB, $2.59/h Community) using `--pin-layers auto` (`16-31` in VRAM) if H200 is busy!
+export GPUS="${GPUS:-NVIDIA H200,NVIDIA RTX PRO 6000 Blackwell Server Edition,NVIDIA H100 NVL}"
 export COUNT=1
-export DISK="${DISK:-300}"
+export DISK="${DISK:-280}"
 export VOLUME=0
-export MINCUDA="${MINCUDA:-12.8}"
+export MINCUDA="${MINCUDA:-}"
 export MINRAM="${MINRAM:-160}"
-export CLOUDS="${CLOUDS:-COMMUNITY}"
+# Avoid wedged Community H200 host <wedged-host> (`CUDA-capable device(s) is/are busy or unavailable`)
+export CLOUDS="${CLOUDS:-SECURE}"
 
-log "Requesting 1x H200 pod ($CLOUDS, DISK=${DISK}GB, CAP_MIN=${CAP_MIN}m)..."
-out=$(python3 "$SUP/pod_deploy.py" "$NAME" "${SSH_KEYS_FILE:-$HOME/.ssh/authorized_keys}")
-drc=$?
-read -r ID HOST PORT GPU RATE <<< "$(printf '%s\n' "$out" | tail -1)"
-if [ $drc -ne 0 ] || [ -z "${ID:-}" ]; then
-    log "No pod placed (pod_deploy rc=$drc, out='$out')"
-    exit 80
-fi
+QUEUE_MAX_MIN="${QUEUE_MAX_MIN:-90}"
+QUEUE_POLL_S="${QUEUE_POLL_S:-30}"
+rm -f "$MY_CLOUD/sft_active_pod_id" 2>/dev/null || true
+q_t0=$(date +%s)
+ID=""
+while :; do
+    log "Requesting 1x GPU pod via pod_deploy_r5.py ($CLOUDS, DISK=${DISK}GB, CAP_MIN=${CAP_MIN}m)..."
+    out=$(python3 "${POD_DEPLOY_R5:-$SUP/pod_deploy_r5.py}" "$NAME" "${SSH_KEYS_FILE:-$HOME/.ssh/authorized_keys}")
+    drc=$?
+    read -r ID HOST PORT GPU RATE <<< "$(printf '%s\n' "$out" | tail -1)"
+    if [ $drc -eq 0 ] && [ -n "${ID:-}" ]; then
+        break
+    fi
+    if [ $(( $(date +%s) - q_t0 )) -ge $(( QUEUE_MAX_MIN * 60 )) ]; then
+        log "Timed out waiting ${QUEUE_MAX_MIN}m for GPU slot (last rc=$drc)"
+        exit 80
+    fi
+    log "GPU quota/capacity full (rc=$drc); queued at \$0/h, retrying in ${QUEUE_POLL_S}s..."
+    sleep "$QUEUE_POLL_S"
+done
 
 T0=$(date +%s)
 OUT="$MY_CLOUD/results/$NAME-$ID"
 KH="$MY_CLOUD/known_hosts.d"
 mkdir -p "$OUT" "$KH"
+echo "$ID" > "$MY_CLOUD/sft_active_pod_id"
 echo "$NAME $ID $HOST $PORT $GPU $RATE $(date -u '+%FT%TZ')" >> "$MY_CLOUD/pods.txt"
 log "Pod $ID ($GPU @ \$$RATE/h) live at $HOST:$PORT -> $OUT"
 
@@ -117,43 +131,28 @@ rsync -a --timeout=120 \
 rsync -a --timeout=120 -e "$RS" \
     "$REPO/data/train_wave12_tokenized.jsonl" "root@$HOST:/workspace/loopedqwen-next/data/train_wave12_tokenized.jsonl" || end_pod 81 "data rsync failed"
 
-# Arm and verify pod-side self-destruct (`CAP_MIN + 5 min`) identical to `probe_launch.sh`
-read -r -d '' SDSCRIPT <<'SD'
-#!/bin/bash
-CAP_MIN=$1; GRACE_S=${2:-300}; L=/workspace/selfdestruct.log
-log() { echo "$(date '+%F %T') [selfdestruct] $*" >> $L; }
-echo $$ > /workspace/selfdestruct.pid
-if [ -z "${RUNPOD_POD_ID:-}" ] || [ -z "${RUNPOD_API_KEY:-}" ]; then
-  while IFS= read -r kv; do case $kv in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export "$kv" ;; esac
-  done < <(tr '\0' '\n' < /proc/1/environ 2>/dev/null)
+# Optional RAM-only HF PRO token injection (never echoed, never written to disk, wiped on EXIT)
+if [ -r "$HOME/.config/hf_r5_cache.token" ]; then
+    python3 - <<'PYTOK' | $S 'umask 077 && cat > /dev/shm/.hf_tok' || true
+import pathlib
+raw = (pathlib.Path.home() / ".config/hf_r5_cache.token").read_text().strip()
+tok = raw.split("=", 1)[-1].strip().strip("'").strip('"') if "=" in raw else raw
+print(tok, end="")
+PYTOK
 fi
-V="VERIFY FAILED"
-if ! command -v runpodctl >/dev/null; then why="runpodctl MISSING"
-elif [ -z "${RUNPOD_POD_ID:-}" ]; then why="RUNPOD_POD_ID MISSING"
-elif [ -z "${RUNPOD_API_KEY:-}" ]; then why="RUNPOD_API_KEY MISSING"
-else
-  out=$(timeout 60 runpodctl get pod "$RUNPOD_POD_ID" 2>&1); rc=$?
-  out=${out//"$RUNPOD_API_KEY"/<key>}
-  if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q -- "$RUNPOD_POD_ID"; then
-    V="verify ok"; why="runpodctl get pod sees $RUNPOD_POD_ID"
-  else
-    why="runpodctl rc $rc"
-  fi
-fi
-log "armed: removal in $((CAP_MIN * 60 + GRACE_S)) s; $V: $why"
-sleep $((CAP_MIN * 60 + GRACE_S))
-log "deadline reached: removing pod ${RUNPOD_POD_ID:-?}"
-runpodctl remove pod "$RUNPOD_POD_ID" >> $L 2>&1 || runpodctl stop pod "$RUNPOD_POD_ID" >> $L 2>&1
-SD
 
-sd=$(printf '%s\n' "$SDSCRIPT" | $S "cat > /workspace/selfdestruct.sh
-  rm -f /workspace/selfdestruct.log
-  setsid nohup bash /workspace/selfdestruct.sh $CAP_MIN >/dev/null 2>&1 </dev/null &
-  for i in \$(seq 1 45); do grep -q armed: /workspace/selfdestruct.log 2>/dev/null && break; sleep 1; done
-  cat /workspace/selfdestruct.log 2>/dev/null")
+# Arm pod-side self-destruct (`CAP_MIN + 5 min`) matching `launch_mxfp4_test.sh` (scoped pod token allows `remove pod`, not `get pod`)
+SD_S=$(( (CAP_MIN + 5) * 60 ))
+sd=$($S "while IFS= read -r kv; do case \$kv in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export \"\$kv\" ;; esac; done < <(tr '\\0' '\\n' < /proc/1/environ 2>/dev/null)
+  if command -v runpodctl >/dev/null && [ -n \"\${RUNPOD_POD_ID:-}\" ]; then
+    setsid nohup bash -c 'while IFS= read -r kv; do case \$kv in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export \"\$kv\" ;; esac; done < <(tr \"\\0\" \"\\n\" < /proc/1/environ 2>/dev/null); echo \"\$(date -u +%FT%TZ) [selfdestruct] armed remove in ${SD_S}s for \$RUNPOD_POD_ID\" >> /workspace/selfdestruct.log; sleep $SD_S; runpodctl remove pod \"\$RUNPOD_POD_ID\" >> /workspace/selfdestruct.log 2>&1' >/dev/null 2>&1 </dev/null &
+    echo \"armed ok \$RUNPOD_POD_ID\"
+  else
+    echo \"missing runpodctl or RUNPOD_POD_ID\"
+  fi")
 case "$sd" in
-    *"armed:"*"verify ok"*) log "Pod self-destruct verified: ${sd##*armed: }" ;;
-    *) end_pod 81 "Pod self-destruct failed verification: $sd" ;;
+    *"armed ok"*) log "Pod self-destruct armed: $sd" ;;
+    *) end_pod 81 "Pod self-destruct failed to arm: $sd" ;;
 esac
 
 st=$($S "rm -f /workspace/sft_job/DONE /workspace/sft_job/PID
@@ -171,9 +170,9 @@ log "Remote SFT job started (PID=$JPID, started_at=$STARTED)"
 
 job_json=$(python3 -c 'import json, sys
 a = sys.argv[1:]
-print(json.dumps({"name": a[0], "pid_file": a[1], "done_file": a[2], "results": a[3], "cap_min": int(a[4]), "started_at": int(a[5]), "logs": a[6:]}))' \
+print(json.dumps({"name": a[0], "pid_file": a[1], "done_file": a[2], "results": a[3], "cap_min": int(a[4]), "started_at": int(a[5]), "progress_file": a[6], "logs": a[7:]}))' \
     "$NAME" "/workspace/sft_job/PID" "/workspace/sft_job/DONE" "/workspace/sft_job/results" "$CAP_MIN" "$STARTED" \
-    "/workspace/sft_job/sft.log" "/workspace/selfdestruct.log")
+    "/workspace/sft_job/HEARTBEAT" "/workspace/sft_job/sft.log" "/workspace/selfdestruct.log")
 
 w=$(printf '%s\n' "$job_json" | $S "cat > /workspace/JOB.json.tmp && mv -f /workspace/JOB.json.tmp /workspace/JOB.json && echo written" 2>&1)
 [ "$(printf '%s\n' "$w" | tail -1)" = "written" ] || end_pod 81 "Failed writing /workspace/JOB.json: $w"

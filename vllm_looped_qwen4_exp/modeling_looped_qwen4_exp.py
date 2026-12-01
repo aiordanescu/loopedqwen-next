@@ -52,7 +52,7 @@ class VllmLoopNextRuntimeConfig:
     per_pass_conditioning: bool = True
     fp32_lora_eval: bool = False
     loop_cd_omega: float = 0.15
-    loop_cd_ref: str = "prev"
+    loop_cd_ref: str = "first"
     loop_cd_rms_match: bool = True
 
     @property
@@ -88,7 +88,7 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
     else:
         cd_omega = 0.15 if num_passes >= 3 else 0.0
 
-    cd_ref = os.environ.get("VLLM_LOOPED_CD_REF", "").strip() or str(lc.get("loop_cd_ref", "prev"))
+    cd_ref = os.environ.get("VLLM_LOOPED_CD_REF", "").strip() or str(lc.get("loop_cd_ref", "first"))
     mixer_layers = tuple(int(x) for x in lc.get("mixer_layers", (19, 23, 27, 31)))
 
     return VllmLoopNextRuntimeConfig(
@@ -326,6 +326,7 @@ class LoopedQwen4ExpController(nn.Module):
         tp_size: int = 1,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device = torch.device("cpu"),
+        defer_ckpt_load: bool = False,
     ) -> None:
         super().__init__()
         self.base_layers = base_layers
@@ -362,7 +363,7 @@ class LoopedQwen4ExpController(nn.Module):
                 src_layer = self.base_layers[rcfg.core_start + offset]
                 share_qwen4_decoder_layer_weights(dst_layer, src_layer)
 
-        if rcfg.ckpt_path:
+        if rcfg.ckpt_path and not defer_ckpt_load:
             self.reload_loop_adapter_inplace(rcfg.ckpt_path, num_passes=rcfg.num_passes, cd_omega=rcfg.loop_cd_omega)
 
     @torch.no_grad()
@@ -528,49 +529,137 @@ def _define_vllm_classes():
     if BaseCausalLM is None or DecoderLayerCls is None:
         return None, None
 
+    def _attach_controller_to_trunk(owner: nn.Module, trunk: nn.Module, vllm_config: VllmConfig, prefix: str) -> None:
+        rcfg = resolve_vllm_loop_config(vllm_config.model_config.hf_config)
+        text_cfg = vllm_config.model_config.hf_text_config
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+
+        n_extra = max(1, rcfg.num_passes - 1)
+        extra_lists = [
+            nn.ModuleList(
+                [
+                    DecoderLayerCls(
+                        vllm_config=vllm_config,
+                        layer_idx=lid,
+                        prefix=f"{prefix}.loop_pass_{p}.layers.{lid}",
+                    )
+                    for lid in range(rcfg.core_start, rcfg.core_end)
+                ]
+            )
+            for p in range(1, n_extra + 1)
+        ]
+        dev = next(trunk.parameters()).device
+        dt = vllm_config.model_config.dtype
+        # Defer ckpt attachment until AFTER load_weights() so base parameter qualnames stay intact during loading!
+        ctrl = LoopedQwen4ExpController(
+            base_layers=trunk.layers,
+            extra_pass_layers=extra_lists,
+            final_mixer=trunk.hyper_connection_mixer,
+            rcfg=rcfg,
+            text_cfg=text_cfg,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            dtype=dt,
+            device=dev,
+            defer_ckpt_load=True,
+        )
+        owner.loop_controller = ctrl
+        owner._loop_weights_bound = False
+
+        orig_trunk_forward = trunk.forward
+
+        def patched_trunk_forward(
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            intermediate_tensors=None,
+            inputs_embeds: Optional[torch.Tensor] = None,
+            **kwargs,
+        ):
+            if ctrl.rcfg.num_passes <= 1:
+                return orig_trunk_forward(
+                    input_ids=input_ids,
+                    positions=positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+            embeds = inputs_embeds if inputs_embeds is not None else trunk.embed_tokens(input_ids)
+            stream_h = embeds.repeat(*([1] * (embeds.ndim - 1)), ctrl.rcfg.hc_count)
+
+            def _run_vllm_layer(layer: nn.Module, h: torch.Tensor, _lid: int) -> torch.Tensor:
+                try:
+                    out = layer(positions=positions, hidden_states=h, ple_input_ids=input_ids, **kwargs)
+                except TypeError:
+                    out = layer(positions, h, **kwargs)
+                return out[0] if isinstance(out, tuple) else out
+
+            return ctrl.run_recurrent_trunk(stream_h, _run_vllm_layer, apply_loop_cd=True)
+
+        trunk.forward = patched_trunk_forward
+
+    def _finalize_loop_weights(owner: nn.Module, loaded: set[str]) -> set[str]:
+        ctrl: LoopedQwen4ExpController = owner.loop_controller
+        # Re-share frozen base layer submodules after load_weights in case vLLM replaced parameter refs
+        for p_idx, pass_layers in enumerate(ctrl.extra_pass_layers):
+            for offset, dst_layer in enumerate(pass_layers):
+                src_layer = ctrl.base_layers[ctrl.rcfg.core_start + offset]
+                share_qwen4_decoder_layer_weights(dst_layer, src_layer)
+        n_attached = 0
+        if ctrl.rcfg.ckpt_path and not getattr(owner, "_loop_weights_bound", False):
+            n_attached = ctrl.reload_loop_adapter_inplace(
+                ctrl.rcfg.ckpt_path,
+                num_passes=ctrl.rcfg.num_passes,
+                cd_omega=ctrl.rcfg.loop_cd_omega,
+            )
+            owner._loop_weights_bound = True
+        for name, _ in owner.named_parameters():
+            if name not in loaded and ".base." in name:
+                orig_name = name.replace(".base.", ".")
+                if orig_name in loaded:
+                    loaded.add(name)
+        print(
+            f"[vllm_looped_qwen4_exp: bound weights on tp_rank={ctrl.tp_rank}/{ctrl.tp_size} "
+            f"device={ctrl.device} (T={ctrl.rcfg.num_passes} cd_omega={ctrl.rcfg.loop_cd_omega:.3f} "
+            f"cd_ref={ctrl.rcfg.loop_cd_ref} attached_loras={n_attached})]",
+            flush=True,
+        )
+        return loaded
+
     class LoopedQwen4ExpForCausalLM(BaseCausalLM):
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-            rcfg = resolve_vllm_loop_config(vllm_config.model_config.hf_config)
-            text_cfg = vllm_config.model_config.hf_text_config
-            tp_rank = get_tensor_model_parallel_rank()
-            tp_size = get_tensor_model_parallel_world_size()
-
             trunk = self.model.language_model if hasattr(self.model, "language_model") else self.model
-            n_extra = max(1, rcfg.num_passes - 1)
-            extra_lists = [
-                nn.ModuleList(
-                    [
-                        DecoderLayerCls(
-                            vllm_config=vllm_config,
-                            layer_idx=lid,
-                            prefix=f"{prefix}.loop_pass_{p}.layers.{lid}",
-                        )
-                        for lid in range(rcfg.core_start, rcfg.core_end)
-                    ]
-                )
-                for p in range(1, n_extra + 1)
-            ]
-            dev = next(self.parameters()).device
-            dt = vllm_config.model_config.dtype
-            self.loop_controller = LoopedQwen4ExpController(
-                base_layers=trunk.layers,
-                extra_pass_layers=extra_lists,
-                final_mixer=trunk.hyper_connection_mixer,
-                rcfg=rcfg,
-                text_cfg=text_cfg,
-                tp_rank=tp_rank,
-                tp_size=tp_size,
-                dtype=dt,
-                device=dev,
-            )
+            _attach_controller_to_trunk(self, trunk, vllm_config, prefix or "model")
+
+        def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
+            loaded = set(super().load_weights(weights))
+            return _finalize_loop_weights(self, loaded)
 
         def reload_loop_adapter_inplace(self, ckpt_or_tensors, *, num_passes=None, cd_omega=None) -> int:
             return self.loop_controller.reload_loop_adapter_inplace(
                 ckpt_or_tensors, num_passes=num_passes, cd_omega=cd_omega
             )
 
-    LoopedCondGen = BaseCondGen
+    if BaseCondGen is not None:
+        class LoopedQwen4ExpForConditionalGeneration(BaseCondGen):
+            def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+                lm = getattr(self, "language_model", self)
+                trunk = lm.model if hasattr(lm, "model") else lm
+                _attach_controller_to_trunk(self, trunk, vllm_config, f"{prefix}.language_model" if prefix else "language_model")
+
+            def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
+                loaded = set(super().load_weights(weights))
+                return _finalize_loop_weights(self, loaded)
+
+            def reload_loop_adapter_inplace(self, ckpt_or_tensors, *, num_passes=None, cd_omega=None) -> int:
+                return self.loop_controller.reload_loop_adapter_inplace(
+                    ckpt_or_tensors, num_passes=num_passes, cd_omega=cd_omega
+                )
+        LoopedCondGen = LoopedQwen4ExpForConditionalGeneration
+    else:
+        LoopedCondGen = LoopedQwen4ExpForCausalLM
     return LoopedQwen4ExpForCausalLM, LoopedCondGen
 
 

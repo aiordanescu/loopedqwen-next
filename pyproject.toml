@@ -25,6 +25,9 @@ h200 = [
     "accelerate>=1.2.0",
 ]
 
+[project.entry-points."vllm.general_plugins"]
+looped_qwen4_exp = "vllm_looped_qwen4_exp:register"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/looped_qwen_next", "vllm_looped_qwen4_exp"]
 

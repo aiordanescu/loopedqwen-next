@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Turnkey Loop x LoopCD Grid Evaluator for Looped Qwen3.8-Flash-Next (`qwen4_exp`)
+# Works across:
+#   - Apple Silicon M3 Ultra 512 GB / M-series Mac (`mlx-serve`, wired-memory safe, quarantine-cleared)
+#   - Multi-GPU / 2x H200 / 2x RTX PRO 6000 (`eval_vllm_paired.py` 2-GPU pipeline OR `vLLM`)
+#   - Merged NVIDIA DGX Sparks (2-4x 128 GB GB10 over 200GbE QSFP + Ray, with Ray env-var propagation & TP-rank bind verification)
+#
+# Examples:
+#   ./tools/portable_eval/run_qwen_next_eval 2-3               # Loops 2 & 3, both w/o and w/ LoopCD (omega=0.15)
+#   ./tools/portable_eval/run_qwen_next_eval 4-6               # Loops 4, 5 & 6, both w/o and w/ LoopCD (omega=0.15)
+#   ./tools/portable_eval/run_qwen_next_eval 2-3 --limit 4     # Fast 4-problem sanity check
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+ACTIVE_PIDS=()
+cleanup() {
+  local p
+  for p in "${ACTIVE_PIDS[@]:-}"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -TERM "$p" 2>/dev/null || true
+  done
+  sleep 1
+  for p in "${ACTIVE_PIDS[@]:-}"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT INT TERM HUP
+
+RANGE="2-3"
+if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
+  RANGE="$1"
+  shift
+fi
+
+CKPT_ARG="auto"
+BACKEND="auto"   # auto | pipeline | vllm | mlx-serve
+OMEGA="0.15"
+CD_MODE="both"   # both | off | on
+SUITES=""
+LIMIT="0"
+OUT_ROOT="$REPO_ROOT/results/portable_eval"
+MODEL_DIR="${HF_MODEL_DIR:-$HOME/.cache/qwen38_next/Qwen3.8-Flash-Next-FP8}"
+MODEL_REPO="Qwen/Qwen3.8-Flash-Next-FP8"
+EVAL_JSONL="$REPO_ROOT/data/eval_hard_suite_final.jsonl"
+VLLM_TP="auto"
+
+usage() {
+  cat <<'EOF'
+Usage: ./tools/portable_eval/run_qwen_next_eval [DEPTH_RANGE] [OPTIONS]
+
+  DEPTH_RANGE           Loop depth or range, e.g. `2-3` (default), `4-6`, `3`
+
+Options:
+  --ckpt <path>         Adapter .safetensors checkpoint (default: auto-detect latest sft/rlvr ckpt)
+  --backend <mode>      auto (default: mlx-serve on macOS arm64; 2-GPU pipeline on 2x >=90GB CUDA; vllm on Ray/4+ GPUs),
+                        pipeline, vllm, or mlx-serve
+  --cd <both|off|on>    Run LoopCD OFF + ON (`both`, default), OFF only (`off`), or ON only (`on`)
+  --omega <float>       LoopCD-Hidden omega when ON (default: 0.15)
+  --suites <csv>        Optional comma-separated suite filter (e.g. lcb_v6_medium_direct52,lcb_v6_hard80)
+  --limit <N>           Optional max items per suite (e.g. 4 for smoke test)
+  --tp <N>              vLLM tensor-parallel size (auto: Ray cluster GPUs or local GPU count)
+  --model-dir <dir>     Model directory (auto-downloads Qwen/Qwen3.8-Flash-Next-FP8 if absent)
+  --out <dir>           Output directory (default: ./results/portable_eval)
+  -h, --help            Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ckpt)      CKPT_ARG="$2"; shift 2 ;;
+    --backend)   BACKEND="$2"; shift 2 ;;
+    --cd)        CD_MODE="$2"; shift 2 ;;
+    --omega)     OMEGA="$2"; shift 2 ;;
+    --suites)    SUITES="$2"; shift 2 ;;
+    --limit)     LIMIT="$2"; shift 2 ;;
+    --tp)        VLLM_TP="$2"; shift 2 ;;
+    --model-dir) MODEL_DIR="$2"; shift 2 ;;
+    --out)       OUT_ROOT="$2"; shift 2 ;;
+    -h|--help)   usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+log() { echo "$(date '+%F %T') [qwen-next-eval] $*"; }
+
+if [[ "$RANGE" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+  D_START="${BASH_REMATCH[1]}"; D_END="${BASH_REMATCH[2]}"
+elif [[ "$RANGE" =~ ^([0-9]+)$ ]]; then
+  D_START="${BASH_REMATCH[1]}"; D_END="$D_START"
+else
+  echo "Invalid depth range '$RANGE' (expected e.g. 2-3 or 4-6)" >&2; exit 2
+fi
+DEPTHS=()
+for ((d = D_START; d <= D_END; d++)); do DEPTHS+=("$d"); done
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  export TMPDIR="/tmp"
+fi
+
+if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+  PY="$VIRTUAL_ENV/bin/python"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  PY="$REPO_ROOT/.venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+resolve_ckpt() {
+  local arg="$1"
+  [ -f "$arg" ] && { echo "$arg"; return 0; }
+  for cand in \
+    "$REPO_ROOT/runs/sft_h200/ckpt_0150.safetensors" \
+    $(ls -t "$REPO_ROOT"/runs/*/*.safetensors 2>/dev/null || true); do
+    [ -f "$cand" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+CKPT_PATH=""
+if [ "$CKPT_ARG" != "none" ]; then
+  CKPT_PATH="$(resolve_ckpt "$CKPT_ARG" || true)"
+  if [ -z "$CKPT_PATH" ] && [ "$CKPT_ARG" != "auto" ]; then
+    echo "FATAL: checkpoint '$CKPT_ARG' not found" >&2; exit 2
+  fi
+fi
+
+# Build arms string `name:num_passes:cd_omega`
+ARMS_LIST=()
+for d in "${DEPTHS[@]}"; do
+  case "$CD_MODE" in
+    both)
+      ARMS_LIST+=("t${d}:${d}:0.0")
+      [ "$d" -ge 2 ] && ARMS_LIST+=("t${d}_cd:${d}:${OMEGA}")
+      ;;
+    off) ARMS_LIST+=("t${d}:${d}:0.0") ;;
+    on)  [ "$d" -ge 2 ] && ARMS_LIST+=("t${d}_cd:${d}:${OMEGA}") || ARMS_LIST+=("t${d}:${d}:0.0") ;;
+    *) echo "Invalid --cd '$CD_MODE'" >&2; exit 2 ;;
+  esac
+done
+ARMS_CSV="$(IFS=,; echo "${ARMS_LIST[*]}")"
+
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+if [ "$BACKEND" = "auto" ]; then
+  if [ "$OS_NAME" = "Darwin" ] && [ "$ARCH_NAME" = "arm64" ]; then
+    BACKEND="mlx-serve"
+  elif command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
+    BACKEND="vllm"
+  else
+    NGPU_LOCAL=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ')
+    NODE_RAM_GIB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 512)
+    # 2-GPU pipeline holds 64 GiB GPU0 + 69 GiB GPU1 + 51.2 GiB CPU PLE (needs >=180 GiB host RAM on unified nodes)
+    if [ "${NGPU_LOCAL:-0}" -ge 2 ] && [ "${NGPU_LOCAL:-0}" -lt 4 ] && [ "${NODE_RAM_GIB:-512}" -ge 180 ]; then
+      BACKEND="pipeline"
+    else
+      BACKEND="vllm"
+    fi
+  fi
+fi
+
+mkdir -p "$OUT_ROOT"
+log "Selected backend=$BACKEND | arms=$ARMS_CSV | ckpt=${CKPT_PATH:-stock}"
+
+ensure_hf_model() {
+  if [ ! -d "$MODEL_DIR" ] || [ -z "$(ls -A "$MODEL_DIR" 2>/dev/null)" ]; then
+    log "Downloading $MODEL_REPO -> $MODEL_DIR..."
+    mkdir -p "$MODEL_DIR"
+    "$PY" - "$MODEL_REPO" "$MODEL_DIR" <<'PY' || exit 4
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=12)
+PY
+  fi
+}
+
+pick_free_port() {
+  local base=$1 p
+  for ((p = base; p < base + 40; p++)); do
+    if ! curl -sf --max-time 1 "http://127.0.0.1:$p/health" >/dev/null 2>&1 \
+      && ! "$PY" -c "import socket,sys; s=socket.socket(); rc=s.connect_ex(('127.0.0.1',$p)); s.close(); sys.exit(0 if rc==0 else 1)" 2>/dev/null; then
+      echo "$p"; return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$BACKEND" = "pipeline" ]; then
+  ensure_hf_model
+  EXTRA_EVAL=()
+  [ -n "$CKPT_PATH" ] && EXTRA_EVAL+=(--ckpt "$CKPT_PATH")
+  [ -n "$SUITES" ] && EXTRA_EVAL+=(--suites "$SUITES")
+  [ "$LIMIT" != "0" ] && EXTRA_EVAL+=(--limit "$LIMIT")
+  exec "$PY" "$REPO_ROOT/scripts/eval_vllm_paired.py" \
+    --model-path "$MODEL_DIR" \
+    --eval-jsonl "$EVAL_JSONL" \
+    --arms "$ARMS_CSV" \
+    --out-dir "$OUT_ROOT" \
+    "${EXTRA_EVAL[@]}"
+
+elif [ "$BACKEND" = "mlx-serve" ]; then
+  MLX_SERVE_BIN="${MLX_SERVE_BIN:-$(command -v mlx-serve || true)}"
+  [ -n "$MLX_SERVE_BIN" ] && [ -x "$MLX_SERVE_BIN" ] || {
+    echo "FATAL: mlx-serve binary not found in PATH (set MLX_SERVE_BIN=/path/to/mlx-serve)" >&2
+    exit 2
+  }
+  xattr -dr com.apple.quarantine "$(dirname "$MLX_SERVE_BIN")" 2>/dev/null || true
+
+  RAM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 137438953472) / 1073741824 ))
+  # Stay safely below macOS Metal's default 75% wired-memory limit (384 GiB on 512 GB M3 Ultra)!
+  if [ "$RAM_GB" -ge 380 ]; then SSD_BUDGET=220
+  elif [ "$RAM_GB" -ge 180 ]; then SSD_BUDGET=135
+  else SSD_BUDGET=80; fi
+  log "Apple Silicon (${RAM_GB} GB RAM): --ssd-budget-gb=$SSD_BUDGET"
+
+  for arm in "${ARMS_LIST[@]}"; do
+    IFS=: read -r aname d om <<< "$arm"
+    sidecar_dir="$OUT_ROOT/sidecars/$aname"
+    if [ -n "$CKPT_PATH" ] && [ "$d" -gt 1 ]; then
+      "$PY" "$REPO_ROOT/scripts/export_mlx_serve_loop.py" \
+        --ckpt "$CKPT_PATH" --out-dir "$sidecar_dir" --num-passes "$d" --cd-omega "$om" >/dev/null
+    fi
+    log "Exported mlx-serve sidecar for $aname -> $sidecar_dir (serve with $MLX_SERVE_BIN --model <pack> --loop-adapter $sidecar_dir)"
+  done
+
+else
+  ensure_hf_model
+  VLLM_BIN="${VLLM_BIN:-$(command -v vllm || echo "$REPO_ROOT/.venv/bin/vllm")}"
+  [ -x "$VLLM_BIN" ] || { echo "FATAL: vllm not found ($VLLM_BIN). On DGX Sparks run ./tools/portable_eval/run_sparks_qwen_next.sh!" >&2; exit 2; }
+
+  EXTRA_DIST=()
+  if [ "$VLLM_TP" = "auto" ]; then
+    if command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
+      VLLM_TP=$(ray status 2>/dev/null | awk '/GPU/ {split($1,a,"/"); print int(a[2]); exit}')
+      [ -z "${VLLM_TP:-}" ] || [ "$VLLM_TP" -lt 1 ] && VLLM_TP=4
+      EXTRA_DIST=(--distributed-executor-backend ray)
+    else
+      VLLM_TP=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')
+    fi
+  elif command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
+    EXTRA_DIST=(--distributed-executor-backend ray)
+  fi
+
+  NODE_RAM_GIB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 512)
+  if [ "${NODE_RAM_GIB:-512}" -lt 200 ]; then
+    GPU_UTIL="0.80"
+  else
+    GPU_UTIL="0.92"
+  fi
+  LM_ONLY_ARG=()
+  if "$VLLM_BIN" serve --help 2>&1 | grep -q -- '--language-model-only'; then
+    LM_ONLY_ARG=(--language-model-only)
+  fi
+
+  for arm in "${ARMS_LIST[@]}"; do
+    IFS=: read -r aname d om <<< "$arm"
+    arm_out="$OUT_ROOT/$aname"
+    mkdir -p "$arm_out"
+    port="$(pick_free_port 8000)" || exit 1
+    log "Starting vLLM [$aname] on port $port (TP=$VLLM_TP ${EXTRA_DIST[*]:-local}, T=$d, omega=$om, util=$GPU_UTIL)..."
+
+    env \
+      VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="VLLM_LOOPED_,CUDA_,NCCL_,GLOO_,TP_,PYTORCH_,TORCH_,FLASHINFER_" \
+      VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="VLLM_LOOPED_CKPT,VLLM_LOOPED_NUM_PASSES,VLLM_LOOPED_CD_OMEGA,VLLM_LOOPED_CD_REF,VLLM_LOOPED_OVERRIDE_DEFAULT_ARCH,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH" \
+      VLLM_LOOPED_CKPT="$CKPT_PATH" \
+      VLLM_LOOPED_NUM_PASSES="$d" \
+      VLLM_LOOPED_CD_OMEGA="$om" \
+      VLLM_LOOPED_CD_REF="first" \
+      "$VLLM_BIN" serve "$MODEL_DIR" \
+        --served-model-name "qwen38-flash-next" \
+        --host 127.0.0.1 --port "$port" \
+        --tensor-parallel-size "$VLLM_TP" \
+        "${EXTRA_DIST[@]}" \
+        "${LM_ONLY_ARG[@]}" \
+        --max-model-len 28672 \
+        --gpu-memory-utilization "$GPU_UTIL" \
+        --trust-remote-code \
+        > "$arm_out/vllm.log" 2>&1 &
+    spid=$!
+    ACTIVE_PIDS+=("$spid")
+
+    up=0
+    for _ in $(seq 1 1800); do
+      kill -0 "$spid" 2>/dev/null || break
+      if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then up=1; break; fi
+      sleep 2
+    done
+    if [ "$up" != 1 ]; then
+      log "ERROR: vLLM failed to start for $aname (see $arm_out/vllm.log)"
+      tail -n 50 "$arm_out/vllm.log" 2>/dev/null || true
+      exit 1
+    fi
+
+    if [ "$d" -gt 1 ] && [ -n "$CKPT_PATH" ]; then
+      bound_cnt=$(grep -c "vllm_looped_qwen4_exp: bound weights on tp_rank=" "$arm_out/vllm.log" 2>/dev/null || echo 0)
+      if [ "${bound_cnt:-0}" -lt "$VLLM_TP" ]; then
+        log "FATAL: Expected $VLLM_TP TP ranks to bind vllm_looped_qwen4_exp weights, saw $bound_cnt!"
+        exit 6
+      fi
+      log "Verified all $bound_cnt/$VLLM_TP TP ranks bound vllm_looped_qwen4_exp!"
+    fi
+
+    "$PY" "$REPO_ROOT/scripts/studio_qwen4_runner.py" \
+      --base-url "http://127.0.0.1:$port/v1" \
+      --model "qwen38-flash-next" \
+      --input "$EVAL_JSONL" \
+      --output "$arm_out/results.jsonl" \
+      --concurrency 16 \
+      $( [ "$LIMIT" != "0" ] && echo "--limit $LIMIT" )
+
+    kill -TERM "$spid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$spid" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+  done
+fi

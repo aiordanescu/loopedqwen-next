@@ -108,7 +108,7 @@ def main() -> None:
 
     sidecar = {
         "format": "mlx_serve_looped_qwen4_exp_v1",
-        "source_ckpt": str(ckpt_path),
+        "source_ckpt": ckpt_path.name,
         "sha256": sha,
         "num_passes": T,
         "core_start": lcfg.core_start,

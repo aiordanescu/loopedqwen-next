@@ -144,7 +144,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--suites", default="", help="Optional comma-separated suite filter")
     ap.add_argument("--limit", type=int, default=0, help="Optional max items (e.g. 4 for smoke test)")
-    ap.add_argument("--arms", default="t2:2:0.0,t3:3:0.0,t3_cd15:3:0.15", help="Comma-separated name:num_passes:cd_omega")
+    ap.add_argument(
+        "--arms",
+        default="t2:2:0.0,t2_cd15:2:0.15,t3:3:0.0,t3_cd15:3:0.15",
+        help="Comma-separated name:num_passes:cd_omega (2x2 LoopCD x {T=2, T=3})",
+    )
     ap.add_argument("--batch-direct", type=int, default=52)
     ap.add_argument("--batch-xhigh", type=int, default=16)
     ap.add_argument("--max-tokens-direct", type=int, default=4096)
@@ -194,6 +198,31 @@ def evaluate_on_loaded_generator(
         "arms": {},
     }
 
+    def _gen_batch_oom_safe(sub_prompts: List[List[int]], **gkw: Any) -> List[Any]:
+        oom = False
+        try:
+            return gen.generate_batch(sub_prompts, **gkw)
+        except torch.cuda.OutOfMemoryError:
+            if len(sub_prompts) <= 1:
+                raise
+            oom = True
+        # IMPORTANT: exit `except` block FIRST so Python frees exception traceback frames holding GPU tensors!
+        assert oom
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        mid = len(sub_prompts) // 2
+        print(
+            f"[eval:oom-fallback] Splitting batch {len(sub_prompts)} -> {mid} + {len(sub_prompts) - mid}",
+            flush=True,
+        )
+        left = _gen_batch_oom_safe(sub_prompts[:mid], **gkw)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        right = _gen_batch_oom_safe(sub_prompts[mid:], **gkw)
+        return left + right
+
     for arm_name, num_t, cd_omega in arms:
         t0_arm = time.perf_counter()
         raw_results: Dict[int, Tuple[str, int, str, float, int]] = {}
@@ -221,7 +250,7 @@ def evaluate_on_loaded_generator(
                     flush=True,
                 )
                 tb = time.perf_counter()
-                samples = gen.generate_batch(
+                samples = _gen_batch_oom_safe(
                     sub_prompts,
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
@@ -247,7 +276,7 @@ def evaluate_on_loaded_generator(
                     flush=True,
                 )
                 tb = time.perf_counter()
-                samples = gen.generate_batch(
+                samples = _gen_batch_oom_safe(
                     sub_prompts,
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
@@ -354,8 +383,8 @@ def evaluate_on_loaded_generator(
             "by_suite": by_suite,
         }
         print(json.dumps({arm_name: full_report["arms"][arm_name]}, indent=2), flush=True)
+        (out_dir / "paired_scorecard.json").write_text(json.dumps(full_report, indent=2) + "\n", encoding="utf-8")
 
-    (out_dir / "paired_scorecard.json").write_text(json.dumps(full_report, indent=2) + "\n", encoding="utf-8")
     return full_report
 
 

@@ -1,0 +1,105 @@
+{
+  "project": "looped-qwen3.8-flash-next-fp8",
+  "base_model": "Qwen/Qwen3.8-Flash-Next-FP8",
+  "completed_utc": "2026-12-01T09:06:57Z",
+  "pod_cleanup_verified_404": true,
+  "active_qwen4next_pods_remaining": 0,
+  "budget_summary_usd": {
+    "ceiling_usd": 100.0,
+    "deepinfra_api_baselines_and_traces_usd": 2.18,
+    "h200_preflight_and_sft150_usd": 31.9,
+    "multi_gpu_eval_and_rlvr_pods_usd": 56.23,
+    "grand_total_usd": 90.31
+  },
+  "sft_heldout_val_nll_trajectory": [
+    {"step": 0, "nll_base_t1": 0.63266, "nll_t2": 0.63266, "nll_anchor_only_t2": 0.63266, "nll_t3": 0.63266, "loop_gain_t2": 0.0, "state_gain_t2": 0.0, "loop_gain_t3": 0.0},
+    {"step": 25, "nll_base_t1": 0.63266, "nll_t2": 0.61049, "nll_anchor_only_t2": 0.61405, "nll_t3": 0.61009, "loop_gain_t2": 0.02217, "state_gain_t2": 0.00357, "loop_gain_t3": 0.02257},
+    {"step": 50, "nll_base_t1": 0.63266, "nll_t2": 0.62265, "nll_anchor_only_t2": 0.62226, "nll_t3": 0.62229, "loop_gain_t2": 0.01001, "state_gain_t2": -0.00039, "loop_gain_t3": 0.01037},
+    {"step": 75, "nll_base_t1": 0.63266, "nll_t2": 0.61616, "nll_anchor_only_t2": 0.61701, "nll_t3": 0.61643, "loop_gain_t2": 0.0165, "state_gain_t2": 0.00085, "loop_gain_t3": 0.01623},
+    {"step": 100, "nll_base_t1": 0.63266, "nll_t2": 0.61672, "nll_anchor_only_t2": 0.61698, "nll_t3": 0.61578, "loop_gain_t2": 0.01594, "state_gain_t2": 0.00026, "loop_gain_t3": 0.01688},
+    {"step": 125, "nll_base_t1": 0.63266, "nll_t2": 0.61477, "nll_anchor_only_t2": 0.61622, "nll_t3": 0.61477, "loop_gain_t2": 0.01789, "state_gain_t2": 0.00145, "loop_gain_t3": 0.01789},
+    {"step": 150, "nll_base_t1": 0.63266, "nll_t2": 0.61292, "nll_anchor_only_t2": 0.61471, "nll_t3": 0.61244, "loop_gain_t2": 0.01973, "state_gain_t2": 0.00178, "loop_gain_t3": 0.02022}
+  ],
+  "paired_lcb_v6_medium_direct52": {
+    "deepinfra_stock_t1": {
+      "instance_type": "DeepInfra API (Qwen/Qwen3.8-Flash)",
+      "num_passes": 1,
+      "cd_omega": 0.0,
+      "passed": 29,
+      "total": 52,
+      "acc": 0.5577,
+      "max_completion_tokens": 4096,
+      "mean_completion_tokens": 1630.0,
+      "cap_hits": 11
+    },
+    "local_stock_t1_parity": {
+      "instance_type": "2x NVIDIA H100 80GB HBM3",
+      "pod_id": "pod-redacted-05",
+      "hourly_rate_usd": 8.78,
+      "num_passes": 1,
+      "cd_omega": 0.0,
+      "passed": 29,
+      "total": 52,
+      "acc": 0.5577,
+      "delta_pp": 0.0,
+      "flips_t1_fail_to_loop_pass": 4,
+      "flips_t1_pass_to_loop_fail": 4,
+      "mcnemar_p": 1.0,
+      "wall_time_s": 2001.93,
+      "effective_tok_per_s": 39.6,
+      "est_cost_usd": 4.8825,
+      "total_prompt_tokens": 28675,
+      "total_completion_tokens": 79183,
+      "mean_completion_tokens": 1522.8,
+      "median_completion_tokens": 861.5,
+      "max_completion_tokens": 4096,
+      "cap_hits": 10
+    },
+    "sft_150_2x2_loopcd_x_depth": {
+      "ckpt": "ckpt_0150_sft (ckpt_0300.safetensors)",
+      "instance_type": "2x NVIDIA H100 80GB HBM3",
+      "pod_id": "pod-redacted-06",
+      "hourly_rate_usd": 8.78,
+      "arms": {
+        "t2": {"num_passes": 2, "cd_omega": 0.0, "passed": 22, "total": 52, "acc": 0.4231, "delta_pp": -13.46, "wins": 3, "losses": 10, "mcnemar_p": 0.09229, "wall_time_s": 1346.62, "effective_tok_per_s": 42.1, "est_cost_usd": 3.2843, "total_completion_tokens": 56707, "mean_completion_tokens": 1090.5, "median_completion_tokens": 900.0, "max_completion_tokens": 2048, "cap_hits": 16},
+        "t2_cd15": {"num_passes": 2, "cd_omega": 0.15, "passed": 24, "total": 52, "acc": 0.4615, "delta_pp": -9.62, "wins": 4, "losses": 9, "mcnemar_p": 0.26685, "wall_time_s": 1539.3, "effective_tok_per_s": 39.4, "est_cost_usd": 3.7542, "total_completion_tokens": 60588, "mean_completion_tokens": 1165.2, "median_completion_tokens": 1077.5, "max_completion_tokens": 2048, "cap_hits": 17},
+        "t3": {"num_passes": 3, "cd_omega": 0.0, "passed": 25, "total": 52, "acc": 0.4808, "delta_pp": -7.69, "wins": 4, "losses": 8, "mcnemar_p": 0.3877, "wall_time_s": 2173.51, "effective_tok_per_s": 26.7, "est_cost_usd": 5.301, "total_completion_tokens": 58018, "mean_completion_tokens": 1115.7, "median_completion_tokens": 837.5, "max_completion_tokens": 2048, "cap_hits": 15},
+        "t3_cd15": {"num_passes": 3, "cd_omega": 0.15, "passed": 21, "total": 52, "acc": 0.4038, "delta_pp": -15.38, "wins": 2, "losses": 10, "mcnemar_p": 0.03857, "wall_time_s": 2022.82, "effective_tok_per_s": 31.0, "est_cost_usd": 4.9334, "total_completion_tokens": 62777, "mean_completion_tokens": 1207.2, "median_completion_tokens": 1228.5, "max_completion_tokens": 2048, "cap_hits": 18}
+      }
+    },
+    "gspo_rlvr_6_2x2_loopcd_x_depth": {
+      "ckpt": "rlvr_ckpt_0006.safetensors",
+      "instance_type": "2x NVIDIA H100 80GB HBM3",
+      "pod_id": "pod-redacted-06",
+      "hourly_rate_usd": 8.78,
+      "rlvr_training_metrics": [
+        {"step": 1, "mean_reward": 0.025, "depth_recoveries_t3_over_t1": 0, "active_trajs": 0, "gnorm_gates": 0.0, "gnorm_lora": 0.0, "wall_s": 471.71},
+        {"step": 2, "mean_reward": 0.05, "depth_recoveries_t3_over_t1": 0, "active_trajs": 0, "gnorm_gates": 0.0, "gnorm_lora": 0.0, "wall_s": 425.49},
+        {"step": 3, "mean_reward": 0.05, "depth_recoveries_t3_over_t1": 0, "active_trajs": 0, "gnorm_gates": 0.0, "gnorm_lora": 0.0, "wall_s": 435.12},
+        {"step": 4, "mean_reward": 0.5188, "depth_recoveries_t3_over_t1": 3, "active_trajs": 4, "gnorm_gates": 0.0229, "gnorm_lora": 0.358, "wall_s": 513.73},
+        {"step": 5, "mean_reward": 0.525, "depth_recoveries_t3_over_t1": 0, "active_trajs": 0, "gnorm_gates": 0.0, "gnorm_lora": 0.0, "wall_s": 424.5},
+        {"step": 6, "mean_reward": 0.6, "depth_recoveries_t3_over_t1": 2, "active_trajs": 8, "gnorm_gates": 0.9071, "gnorm_lora": 13.5615, "wall_s": 429.26}
+      ],
+      "arms": {
+        "t2": {"num_passes": 2, "cd_omega": 0.0, "passed": 10, "total": 52, "acc": 0.1923, "delta_pp": -36.54, "wins": 2, "losses": 21, "mcnemar_p": 7e-05, "wall_time_s": 1332.5, "effective_tok_per_s": 58.5, "est_cost_usd": 3.2498, "total_completion_tokens": 77936, "mean_completion_tokens": 1498.8, "median_completion_tokens": 2048.0, "max_completion_tokens": 2048, "cap_hits": 32},
+        "t2_cd15": {"num_passes": 2, "cd_omega": 0.15, "passed": 11, "total": 52, "acc": 0.2115, "delta_pp": -34.62, "wins": 4, "losses": 22, "mcnemar_p": 0.00053, "wall_time_s": 1324.84, "effective_tok_per_s": 58.7, "est_cost_usd": 3.2311, "total_completion_tokens": 77703, "mean_completion_tokens": 1494.3, "median_completion_tokens": 2048.0, "max_completion_tokens": 2048, "cap_hits": 30},
+        "t3": {"num_passes": 3, "cd_omega": 0.0, "passed": 9, "total": 52, "acc": 0.1731, "delta_pp": -38.46, "wins": 1, "losses": 21, "mcnemar_p": 1e-05, "wall_time_s": 1695.8, "effective_tok_per_s": 45.4, "est_cost_usd": 4.1359, "total_completion_tokens": 76910, "mean_completion_tokens": 1479.0, "median_completion_tokens": 2048.0, "max_completion_tokens": 2048, "cap_hits": 28},
+        "t3_cd15": {"num_passes": 3, "cd_omega": 0.15, "passed": 10, "total": 52, "acc": 0.1923, "delta_pp": -36.54, "wins": 3, "losses": 22, "mcnemar_p": 0.00016, "wall_time_s": 1853.31, "effective_tok_per_s": 40.4, "est_cost_usd": 4.52, "total_completion_tokens": 74865, "mean_completion_tokens": 1439.7, "median_completion_tokens": 2048.0, "max_completion_tokens": 2048, "cap_hits": 27}
+      }
+    }
+  },
+  "mlx_serve_exports": {
+    "export_root": "runs/mlx_serve_export",
+    "recommended_bundle": "sft_150_t3",
+    "bundles": {
+      "sft_150_t2": {"num_passes": 2, "cd_omega": 0.0, "tensor_count": 522},
+      "sft_150_t2_cd15": {"num_passes": 2, "cd_omega": 0.15, "tensor_count": 522},
+      "sft_150_t3": {"num_passes": 3, "cd_omega": 0.0, "tensor_count": 780},
+      "sft_150_t3_cd15": {"num_passes": 3, "cd_omega": 0.15, "tensor_count": 780},
+      "rlvr_6_t2": {"num_passes": 2, "cd_omega": 0.0, "tensor_count": 522, "sha256": "13e308ef4246620318a1a0ded9c8a7c06aabcf9a092273649bf8b9f1dc45500f"},
+      "rlvr_6_t2_cd15": {"num_passes": 2, "cd_omega": 0.15, "tensor_count": 522, "sha256": "13e308ef4246620318a1a0ded9c8a7c06aabcf9a092273649bf8b9f1dc45500f"},
+      "rlvr_6_t3": {"num_passes": 3, "cd_omega": 0.0, "tensor_count": 780, "sha256": "fc58f0a41c8219f8a867a0d240c1d18d39631b8e0e0895578c881907ffb0b776"},
+      "rlvr_6_t3_cd15": {"num_passes": 3, "cd_omega": 0.15, "tensor_count": 780, "sha256": "fc58f0a41c8219f8a867a0d240c1d18d39631b8e0e0895578c881907ffb0b776"}
+    }
+  }
+}

@@ -108,28 +108,29 @@ def _cached_gdn_forward_gva_safe(
     k_gva = k_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else k_norm
 
     if HAS_FLA and query.is_cuda:
-        if recurrent_state is not None and seq_len == 1:
-            core_attn_out, last_recurrent_state = fla_fused_recurrent_gated_delta_rule(
-                q_gva,
-                k_gva,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=False,
-            )
-        else:
-            core_attn_out, last_recurrent_state = fla_chunk_gated_delta_rule(
-                q_gva,
-                k_gva,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=False,
-            )
+        with torch.cuda.device(query.device):
+            if recurrent_state is not None and seq_len == 1:
+                core_attn_out, last_recurrent_state = fla_fused_recurrent_gated_delta_rule(
+                    q_gva,
+                    k_gva,
+                    value,
+                    g=g,
+                    beta=beta,
+                    initial_state=recurrent_state,
+                    output_final_state=cache is not None,
+                    use_qk_l2norm_in_kernel=False,
+                )
+            else:
+                core_attn_out, last_recurrent_state = fla_chunk_gated_delta_rule(
+                    q_gva,
+                    k_gva,
+                    value,
+                    g=g,
+                    beta=beta,
+                    initial_state=recurrent_state,
+                    output_final_state=cache is not None,
+                    use_qk_l2norm_in_kernel=False,
+                )
     else:
         if recurrent_state is not None and seq_len == 1:
             core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
@@ -641,27 +642,30 @@ class BatchedLoopedKVGenerator:
         ldev = self.layer_devs[lid]
         if stream_h.device != ldev:
             stream_h = stream_h.to(ldev)
+        import contextlib
 
-        if layer.ple is not None:
-            pids = ple_input_ids.to(ldev)
-            cm = conv_mask.to(ldev) if conv_mask is not None else None
-            stream_h = stream_h + layer.ple(stream_h, pids, cache, conv_mask=cm)
+        ctx_dev = torch.cuda.device(ldev) if ldev.type == "cuda" else contextlib.nullcontext()
+        with ctx_dev:
+            if layer.ple is not None:
+                pids = ple_input_ids.to(ldev)
+                cm = conv_mask.to(ldev) if conv_mask is not None else None
+                stream_h = stream_h + layer.ple(stream_h, pids, cache, conv_mask=cm)
 
-        mixed_attn, hyper_in, inj_attn = layer.attn_hyper_connection(stream_h)
-        if layer.layer_type == "linear_attention":
-            cm = conv_mask.to(ldev) if conv_mask is not None else None
-            attn_out = _cached_gdn_forward_gva_safe(layer.linear_attn, mixed_attn, cache=cache, attention_mask=cm)
-        else:
-            pl = pad_lens.to(ldev) if pad_lens is not None else None
-            attn_out, _ = patched_qwen4_attention_forward(
-                layer.self_attn, mixed_attn, pos_by_dev[ldev], cache=cache, pad_lens=pl
-            )
-        stream_h = hyper_in + (attn_out.unsqueeze(-2) * inj_attn.unsqueeze(-1)).flatten(-2)
+            mixed_attn, hyper_in, inj_attn = layer.attn_hyper_connection(stream_h)
+            if layer.layer_type == "linear_attention":
+                cm = conv_mask.to(ldev) if conv_mask is not None else None
+                attn_out = _cached_gdn_forward_gva_safe(layer.linear_attn, mixed_attn, cache=cache, attention_mask=cm)
+            else:
+                pl = pad_lens.to(ldev) if pad_lens is not None else None
+                attn_out, _ = patched_qwen4_attention_forward(
+                    layer.self_attn, mixed_attn, pos_by_dev[ldev], cache=cache, pad_lens=pl
+                )
+            stream_h = hyper_in + (attn_out.unsqueeze(-2) * inj_attn.unsqueeze(-1)).flatten(-2)
 
-        mixed_mlp, hyper_in2, inj_mlp = layer.mlp_hyper_connection(stream_h)
-        mlp_out = layer.mlp(mixed_mlp)
-        stream_h = hyper_in2 + (mlp_out.unsqueeze(-2) * inj_mlp.unsqueeze(-1)).flatten(-2)
-        return stream_h
+            mixed_mlp, hyper_in2, inj_mlp = layer.mlp_hyper_connection(stream_h)
+            mlp_out = layer.mlp(mixed_mlp)
+            stream_h = hyper_in2 + (mlp_out.unsqueeze(-2) * inj_mlp.unsqueeze(-1)).flatten(-2)
+            return stream_h
 
     @torch.no_grad()
     def step_cached(

@@ -300,9 +300,18 @@ class ShardedFP8Embedding( torch.nn.Module ):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         orig_dev = input_ids.device
         idx = input_ids if orig_dev == self.weight.device else input_ids.to(self.weight.device)
-        rows = self.weight[idx]
-        out = (rows.float() * self.weight_scale.float()).to(self.out_dtype)
-        return out if out.device == orig_dev else out.to(orig_dev, non_blocking=True)
+        flat_idx = idx.reshape(-1)
+        # Gather raw uint8 bytes (`index_cpu` is not implemented for `float8_e4m3fn` on Linux PyTorch 2.8 CPU!)
+        rows_u8 = self.weight.view(torch.uint8).index_select(0, flat_idx).view(*idx.shape, self.embedding_dim)
+        deq_dev = (
+            torch.device("cuda", torch.cuda.current_device())
+            if (rows_u8.device.type == "cpu" and torch.cuda.is_available())
+            else rows_u8.device
+        )
+        rows_fp8 = rows_u8.to(deq_dev, non_blocking=True).view(torch.float8_e4m3fn)
+        scale = self.weight_scale.to(device=deq_dev, dtype=torch.float32)
+        out = (rows_fp8.float() * scale).to(self.out_dtype)
+        return out if out.device == orig_dev else out.to(orig_dev)
 
 
 class SelectiveQwen4ExpCausalLM(torch.nn.Module):

@@ -171,24 +171,26 @@ def _gdn_forward_varlen_safe(
     if HAS_FLA and query.is_cuda:
         # Normalize Q/K in eager FP32 before GVA repeat (3x fewer heads) and pass `use_qk_l2norm_in_kernel=False`
         # so `fla==0.4.0`'s `l2norm_fwd_kernel` (`T: tl.constexpr`) never recompiles on variable-length sequences!
-        qf = query.float()
-        kf = key.float()
-        q_norm = (qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6)).to(query.dtype)
-        k_norm = (kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)).to(key.dtype)
-        n_rep_gva = gdn.num_v_heads // gdn.num_k_heads
-        q_fla = q_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else q_norm
-        k_fla = k_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else k_norm
-        core_attn_out, _ = fla_chunk_gated_delta_rule(
-            q_fla,
-            k_fla,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens if has_multi_segments else None,
-        )
+        # Bind `torch.cuda.device(query.device)` so 2-GPU pipeline launches Triton on `cuda:1` cleanly!
+        with torch.cuda.device(query.device):
+            qf = query.float()
+            kf = key.float()
+            q_norm = (qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6)).to(query.dtype)
+            k_norm = (kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)).to(key.dtype)
+            n_rep_gva = gdn.num_v_heads // gdn.num_k_heads
+            q_fla = q_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else q_norm
+            k_fla = k_norm.repeat_interleave(n_rep_gva, dim=2) if n_rep_gva > 1 else k_norm
+            core_attn_out, _ = fla_chunk_gated_delta_rule(
+                q_fla,
+                k_fla,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=False,
+                cu_seqlens=cu_seqlens if has_multi_segments else None,
+            )
     elif not has_multi_segments:
         core_attn_out, _ = torch_chunk_gated_delta_rule(
             query,
@@ -416,35 +418,39 @@ class LoopedQwen4Exp(nn.Module):
         ple_input_ids: Optional[torch.Tensor] = None,
         record_topk_into: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
-        if layer.ple is not None:
-            stream_h = stream_h + layer.ple(stream_h, ple_input_ids, cache=None, conv_mask=conv_mask)
+        import contextlib
 
-        mixed_attn, hyper_in, inj_attn = layer.attn_hyper_connection(stream_h)
-        if layer.layer_type == "linear_attention":
-            attn_out = _gdn_forward_varlen_safe(
-                layer.linear_attn, mixed_attn, cu_seqlens=cu_seqlens, conv_mask=conv_mask
-            )
-        else:
-            attn_out, _ = patched_qwen4_attention_forward(
-                layer.self_attn, mixed_attn, position_embeddings, doc_ids=doc_ids
-            )
-        stream_h = hyper_in + (attn_out.unsqueeze(-2) * inj_attn.unsqueeze(-1)).flatten(-2)
+        ctx_dev = torch.cuda.device(stream_h.device) if stream_h.is_cuda else contextlib.nullcontext()
+        with ctx_dev:
+            if layer.ple is not None:
+                stream_h = stream_h + layer.ple(stream_h, ple_input_ids, cache=None, conv_mask=conv_mask)
 
-        mixed_mlp, hyper_in2, inj_mlp = layer.mlp_hyper_connection(stream_h)
-        if record_topk_into is None:
-            mlp_out = layer.mlp(mixed_mlp)
-        else:
-            bsz, seq_len, hdim = mixed_mlp.shape
-            flat_x = mixed_mlp.view(-1, hdim)
-            sh_out = layer.mlp.shared_expert(flat_x)
-            _, rw, sel_exp = layer.mlp.gate(flat_x)
-            record_topk_into.append(sel_exp.detach())
-            exp_out = layer.mlp.experts(flat_x, sel_exp, rw)
-            sh_out = torch.sigmoid(layer.mlp.shared_expert_gate(flat_x)) * sh_out
-            mlp_out = (exp_out + sh_out).reshape(bsz, seq_len, hdim)
+            mixed_attn, hyper_in, inj_attn = layer.attn_hyper_connection(stream_h)
+            if layer.layer_type == "linear_attention":
+                attn_out = _gdn_forward_varlen_safe(
+                    layer.linear_attn, mixed_attn, cu_seqlens=cu_seqlens, conv_mask=conv_mask
+                )
+            else:
+                attn_out, _ = patched_qwen4_attention_forward(
+                    layer.self_attn, mixed_attn, position_embeddings, doc_ids=doc_ids
+                )
+            stream_h = hyper_in + (attn_out.unsqueeze(-2) * inj_attn.unsqueeze(-1)).flatten(-2)
 
-        stream_h = hyper_in2 + (mlp_out.unsqueeze(-2) * inj_mlp.unsqueeze(-1)).flatten(-2)
-        return stream_h
+            mixed_mlp, hyper_in2, inj_mlp = layer.mlp_hyper_connection(stream_h)
+            if record_topk_into is None:
+                mlp_out = layer.mlp(mixed_mlp)
+            else:
+                bsz, seq_len, hdim = mixed_mlp.shape
+                flat_x = mixed_mlp.view(-1, hdim)
+                sh_out = layer.mlp.shared_expert(flat_x)
+                _, rw, sel_exp = layer.mlp.gate(flat_x)
+                record_topk_into.append(sel_exp.detach())
+                exp_out = layer.mlp.experts(flat_x, sel_exp, rw)
+                sh_out = torch.sigmoid(layer.mlp.shared_expert_gate(flat_x)) * sh_out
+                mlp_out = (exp_out + sh_out).reshape(bsz, seq_len, hdim)
+
+            stream_h = hyper_in2 + (mlp_out.unsqueeze(-2) * inj_mlp.unsqueeze(-1)).flatten(-2)
+            return stream_h
 
     @torch.no_grad()
     def produce_boundary_anchor(

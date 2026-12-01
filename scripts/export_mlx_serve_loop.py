@@ -13,13 +13,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Dict
 
 import safetensors.torch as st_torch
 import torch
 
-from looped_qwen_next.loop_math import LoopNextConfig
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from looped_qwen_next.loop_math import LoopNextConfig  # noqa: E402
 
 
 def main() -> None:

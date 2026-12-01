@@ -12,7 +12,7 @@ if [ -z "${_FROZEN:-}" ]; then
     _FROZEN=1 exec bash "$t" "$@"
 fi
 
-RLVR_STEPS="${1:-80}"
+RLVR_STEPS="${1:-6}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 SUP="${SUP:-${REPO}/../cloud_supervisor}"
@@ -20,7 +20,7 @@ MY_CLOUD="$REPO/cloud"
 SFT_RUN_DIR="$REPO/runs/sft_loop_v1"
 LOCAL_OUT="$REPO/runs/blackwell_eval_rlvr"
 NAME="eval-qwen4next"
-CAP_MIN="${CAP_MIN:-210}"
+CAP_MIN="${CAP_MIN:-170}"
 POLL_S=20
 SSH_WAIT_S=360
 
@@ -30,13 +30,14 @@ log() { echo "$(date '+%F %T') [qwen4-2gpu] $*"; }
 export SUP_DIR="$SUP"
 export IMAGE="${IMAGE:-runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404}"
 # Prefer 2x H200 (287 GiB total, now unlocked by H200 quota increase!) or 2x RTX PRO 6000 Blackwell (192 GB) / 2x H100 NVL (188 GB)
-export GPUS="${GPUS:-NVIDIA RTX PRO 6000 Blackwell Server Edition,NVIDIA H200,NVIDIA H100 NVL}"
+export GPUS="${GPUS:-NVIDIA RTX PRO 6000 Blackwell Server Edition,NVIDIA RTX PRO 6000 Blackwell Workstation Edition,NVIDIA H100 NVL,NVIDIA H100 80GB HBM3,NVIDIA H100 PCIe,NVIDIA H200}"
 export COUNT=2
 export DISK="${DISK:-320}"
 export VOLUME=0
 export MINCUDA=""
-export MINRAM="${MINRAM:-180}"
-export CLOUDS="${CLOUDS:-SECURE}"
+# Note: pod_deploy_r5 passes MINRAM as `minRamPerGpu` (64 GB/GPU = 128 GB total host RAM for 51.2 GiB CPU PLE!)
+export MINRAM="${MINRAM:-64}"
+export CLOUDS="${CLOUDS:-SECURE,COMMUNITY}"
 
 QUEUE_MAX_MIN="${QUEUE_MAX_MIN:-90}"
 QUEUE_POLL_S="${QUEUE_POLL_S:-35}"
@@ -115,6 +116,10 @@ rsync -a --timeout=120 --exclude '.venv' --exclude '.git' --exclude '__pycache__
     -e "$RS" "$REPO/" "root@$HOST:/workspace/loopedqwen-next/" || end_pod 81 "repo rsync failed"
 rsync -a --timeout=120 -e "$RS" \
     "$REPO/data/eval_hard_suite_final.jsonl" "$REPO/data/rlvr_hard_prompts.jsonl" "root@$HOST:/workspace/loopedqwen-next/data/" || end_pod 81 "data rsync failed"
+if [ -s "$LOCAL_OUT/stock_t1_direct52/paired_scorecard.json" ]; then
+    log "Uploading existing stock_t1_direct52 scorecard so pod skips redundant 34m Stock T=1 baseline..."
+    rsync -a --timeout=90 -e "$RS" "$LOCAL_OUT/stock_t1_direct52" "root@$HOST:/workspace/eval_job/results/" || true
+fi
 
 SD_S=$(( (CAP_MIN + 5) * 60 ))
 sd=$($S "while IFS= read -r kv; do case \$kv in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export \"\$kv\" ;; esac; done < <(tr '\\0' '\\n' < /proc/1/environ 2>/dev/null)
@@ -184,15 +189,63 @@ import torch
 from transformers.cache_utils import DynamicCache
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedDeltaNet
+from looped_qwen_next.anchor_store import ShardedFP8Embedding
+from looped_qwen_next.h200_kernels import FP8RoutedExperts, QSASelection, block_sparse_qsa_attention
 from looped_qwen_next.infer_cache import _cached_gdn_forward_gva_safe
 from looped_qwen_next import model as lq_model
+ple_cpu = ShardedFP8Embedding(64, 32, device='cpu')
+ple_out = ple_cpu(torch.randint(0, 64, (2, 8)))
+assert ple_out.shape == (2, 8, 32) and ple_out.device.type == 'cpu'
 cfg = Qwen4ExpTextConfig.from_dict({'hidden_size': 128, 'linear_num_key_heads': 2, 'linear_key_head_dim': 32, 'linear_num_value_heads': 6, 'linear_value_head_dim': 32, 'num_hidden_layers': 1, 'layer_types': ['linear_attention']})
-gdn = Qwen4ExpTextGatedDeltaNet(cfg, 0).cuda().bfloat16()
-c = DynamicCache(config=cfg)
-x = torch.randn(2, 16, 128, device='cuda', dtype=torch.bfloat16)
-y_pre = _cached_gdn_forward_gva_safe(gdn, x, cache=c)
-y_dec = _cached_gdn_forward_gva_safe(gdn, x[:, :1], cache=c)
-print('2GPU_PREFLIGHT_OK HAS_FLA:', lq_model.HAS_FLA, 'shapes:', y_pre.shape, y_dec.shape)
+# Explicitly test BOTH cuda:0 AND cuda:1 while current_device == 0 to verify multi-GPU Triton context binding!
+torch.cuda.set_device(0)
+for dev_i in [0, 1]:
+    d = f'cuda:{dev_i}'
+    gdn = Qwen4ExpTextGatedDeltaNet(cfg, 0).to(d).bfloat16()
+    c = DynamicCache(config=cfg)
+    x = torch.randn(2, 16, 128, device=d, dtype=torch.bfloat16)
+    y_pre = _cached_gdn_forward_gva_safe(gdn, x, cache=c)
+    y_dec = _cached_gdn_forward_gva_safe(gdn, x[:, :1], cache=c)
+    # Also test FP8RoutedExperts forward + backward VJP on cuda:1 while current_device == 0!
+    exp = FP8RoutedExperts(
+        torch.zeros((4, 256, 128), dtype=torch.float8_e4m3fn, device=d),
+        torch.zeros((4, 128, 128), dtype=torch.float8_e4m3fn, device=d),
+        torch.ones((4, 2, 1), dtype=torch.float32, device=d),
+        torch.ones((4, 1, 1), dtype=torch.float32, device=d),
+    )
+    xm = torch.randn((32, 128), device=d, dtype=torch.bfloat16, requires_grad=True)
+    sel_m = torch.randint(0, 4, (32, 2), device=d)
+    rw_m = torch.full((32, 2), 0.5, device=d, dtype=torch.bfloat16, requires_grad=True)
+    exp(xm, sel_m, rw_m).sum().backward()
+    torch.cuda.synchronize(d)
+# Verify real-dimension B=26 batched QSA prefill (`Hq=24, Hkv=2, Dh=256, S=2048`) uses < 5 GiB VRAM!
+torch.cuda.reset_peak_memory_stats()
+with torch.no_grad():
+    qb = torch.randn((26, 24, 2048, 256), device='cuda', dtype=torch.bfloat16)
+    kb = torch.randn((26, 2, 2048, 256), device='cuda', dtype=torch.bfloat16)
+    vb = torch.randn((26, 2, 2048, 256), device='cuda', dtype=torch.bfloat16)
+    sb = QSASelection(selected_blocks=torch.randint(0, 512, (26, 2048, 512), device='cuda'), num_complete_blocks=512, compress_ratio=4)
+    ob = block_sparse_qsa_attention(qb, kb, vb, sb, 256**-0.5)
+    torch.cuda.synchronize()
+    qsa_b26_gib = torch.cuda.max_memory_allocated() / (1024**3)
+    assert qsa_b26_gib < 6.0, f'Batched B=26 QSA peak too high: {qsa_b26_gib:.2f} GiB'
+    del qb, kb, vb, sb, ob
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    exp_big = FP8RoutedExperts(
+        torch.zeros((16, 2048, 2560), dtype=torch.float8_e4m3fn, device='cuda'),
+        torch.zeros((16, 2560, 1024), dtype=torch.float8_e4m3fn, device='cuda'),
+        torch.ones((16, 16, 20), dtype=torch.float32, device='cuda'),
+        torch.ones((16, 20, 8), dtype=torch.float32, device='cuda'),
+    )
+    xb_moe = torch.randn((33280, 2560), device='cuda', dtype=torch.bfloat16)
+    sel_b = torch.randint(0, 16, (33280, 10), device='cuda')
+    rw_b = torch.full((33280, 10), 0.1, device='cuda', dtype=torch.bfloat16)
+    ob_moe = exp_big(xb_moe, sel_b, rw_b)
+    torch.cuda.synchronize()
+    moe_b26_gib = torch.cuda.max_memory_allocated() / (1024**3)
+    assert moe_b26_gib < 5.0, f'Batched B=26 MoE peak too high: {moe_b26_gib:.2f} GiB'
+print(f'2GPU_PREFLIGHT_OK HAS_FLA: {lq_model.HAS_FLA} B26_QSA_PEAK={qsa_b26_gib:.2f}GiB B26_MOE_PEAK={moe_b26_gib:.2f}GiB shapes:', y_pre.shape, y_dec.shape)
 " || finish 12
 
 echo "=== [1/3] Downloading Qwen/Qwen3.8-Flash-Next-FP8 (full_text) ==="

@@ -149,8 +149,8 @@ def vectorized_qsa_indexer_forward(
     blk_idx = torch.arange(num_blocks, device=hidden_states.device)  # [num_blocks]
     blk_doc = doc_ids[:, : num_blocks * cr : cr] if doc_ids is not None else None
 
-    # Tile over query positions (`q_tile = 2048`) so `[B, q_tile, H_idx, num_blocks]` uses `< 100 MiB` instead of `4.5 GiB`!
-    q_tile = 2048
+    # Tile over query positions (`bsz * q_tile <= 2048`) so `[B, q_tile, H_idx, num_blocks]` uses `< 100 MiB` at any batch size!
+    q_tile = max(1, 2048 // max(1, batch_size))
     sel_chunks = []
     bf_f32 = block_key_states.float()
     scale_idx = 1.0 / math.sqrt(head_dim)
@@ -249,14 +249,15 @@ def block_sparse_qsa_attention(
     via per-chunk checkpointed `index_select` sparse block-gather (`4 MB` index at `16k`!).
     """
     needs_grad = bool(torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad))
-    if q_chunk_size <= 0:
-        q_chunk_size = 256 if needs_grad else (512 if query.is_cuda else 256)
     bsz, h_q, seq_len, head_dim = query.shape
+    if q_chunk_size <= 0:
+        base_chunk = 256 if needs_grad else (512 if query.is_cuda else 256)
+        q_chunk_size = max(1, base_chunk // max(1, bsz))
     h_kv = key.shape[1]
     kv_len = key.shape[2]
     n_rep = h_q // h_kv
 
-    if kv_len <= dense_threshold:
+    if kv_len <= dense_threshold and bsz * seq_len <= 1024:
         bool_mask = qsa_selection_to_bool_mask(sel, seq_len, kv_len, query.device)
         try:
             out = F.scaled_dot_product_attention(
@@ -555,49 +556,59 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
 
         m_tot = x_sorted.shape[0]
         gate_up_out = torch.empty((m_tot, two_i), dtype=work_dtype, device=hidden_states.device)
-        unweighted_out = torch.empty((m_tot, hidden_dim), dtype=work_dtype, device=hidden_states.device)
 
         if use_triton and m_tot > 0:
-            block_m, block_n, block_k = 64, 64, 64
-            exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
-            n_tiles = exp_ids.shape[0]
-            _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(two_i, block_n))](
-                x_sorted,
-                gate_up_proj,
-                gate_up_scale,
-                gate_up_out,
-                exp_ids,
-                tile_starts,
-                end_offsets,
-                N=two_i,
-                K=hidden_dim,
-                S_r=two_i // 128,
-                S_c=hidden_dim // 128,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
-                TRANSPOSE_W=False,
-            )
-            gate, up = gate_up_out.chunk(2, dim=-1)
-            act_mid = (F.silu(gate.float()) * up.float()).to(work_dtype)
-            _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(hidden_dim, block_n))](
-                act_mid,
-                down_proj,
-                down_scale,
-                unweighted_out,
-                exp_ids,
-                tile_starts,
-                end_offsets,
-                N=hidden_dim,
-                K=inter_dim,
-                S_r=hidden_dim // 128,
-                S_c=inter_dim // 128,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
-                TRANSPOSE_W=False,
-            )
+            with torch.cuda.device(hidden_states.device):
+                block_m, block_n, block_k = 64, 64, 64
+                exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
+                n_tiles = exp_ids.shape[0]
+                _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(two_i, block_n))](
+                    x_sorted,
+                    gate_up_proj,
+                    gate_up_scale,
+                    gate_up_out,
+                    exp_ids,
+                    tile_starts,
+                    end_offsets,
+                    N=two_i,
+                    K=hidden_dim,
+                    S_r=two_i // 128,
+                    S_c=hidden_dim // 128,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    BLOCK_K=block_k,
+                    TRANSPOSE_W=False,
+                )
+                del x_sorted
+                act_mid = torch.empty((m_tot, inter_dim), dtype=work_dtype, device=hidden_states.device)
+                for r0 in range(0, m_tot, 65536):
+                    r1 = min(r0 + 65536, m_tot)
+                    g_c = gate_up_out[r0:r1, :inter_dim]
+                    u_c = gate_up_out[r0:r1, inter_dim:]
+                    act_mid[r0:r1] = (F.silu(g_c.float()) * u_c.float()).to(work_dtype)
+                if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]):
+                    gate_up_out = torch.empty(0, dtype=work_dtype, device=hidden_states.device)
+                unweighted_out = torch.empty((m_tot, hidden_dim), dtype=work_dtype, device=hidden_states.device)
+                _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(hidden_dim, block_n))](
+                    act_mid,
+                    down_proj,
+                    down_scale,
+                    unweighted_out,
+                    exp_ids,
+                    tile_starts,
+                    end_offsets,
+                    N=hidden_dim,
+                    K=inter_dim,
+                    S_r=hidden_dim // 128,
+                    S_c=inter_dim // 128,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    BLOCK_K=block_k,
+                    TRANSPOSE_W=False,
+                )
+                del act_mid
         else:
+            unweighted_out = torch.empty((m_tot, hidden_dim), dtype=work_dtype, device=hidden_states.device)
             # CPU / non-128 fallback: iterate over non-empty slices from contiguous `counts` on host (1 tiny read of [E] ints)
             counts_cpu = counts.tolist()
             pos = 0
@@ -621,10 +632,20 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
                     work_dtype,
                 )
                 unweighted_out[s0:s1] = F.linear(mid, w_dn)
+            del x_sorted
 
-        # Deterministic FP32 K-expert reduction via `inv_perm` (zero non-deterministic BF16 CUDA `atomicAdd`!)
-        weighted_f32 = unweighted_out.float() * w_sorted.float().unsqueeze(-1)
-        out = weighted_f32.index_select(0, inv_perm).view(num_tokens, top_k, hidden_dim).sum(dim=1).to(orig_dtype)
+        # Deterministic chunked FP32 K-expert reduction via `inv_perm` (< 0.25 GiB peak instead of 18.9 GiB!)
+        out = torch.empty((num_tokens, hidden_dim), dtype=orig_dtype, device=hidden_states.device)
+        if num_tokens > 0:
+            inv_2d = inv_perm.view(num_tokens, top_k)
+            for t0_red in range(0, num_tokens, 4096):
+                t1_red = min(num_tokens, t0_red + 4096)
+                idx_chunk = inv_2d[t0_red:t1_red].reshape(-1)
+                u_chunk = unweighted_out.index_select(0, idx_chunk).float()
+                w_chunk = w_sorted.index_select(0, idx_chunk).float().unsqueeze(-1)
+                out[t0_red:t1_red] = (
+                    (u_chunk * w_chunk).view(t1_red - t0_red, top_k, hidden_dim).sum(dim=1).to(orig_dtype)
+                )
 
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(
@@ -700,52 +721,53 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
                 and inter_dim % 128 == 0
             )
             if use_triton and m_tot > 0:
-                block_m, block_n, block_k = 64, 64, 64
-                exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
-                n_tiles = exp_ids.shape[0]
-                # d_mid = dy_weighted @ down_proj[e] (`down_proj` has shape [E, H, I], i.e. [E, K=H, N=I], TRANSPOSE_W=True!)
-                _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(inter_dim, block_n))](
-                    dy_weighted,
-                    down_proj,
-                    down_scale,
-                    d_mid,
-                    exp_ids,
-                    tile_starts,
-                    end_offsets,
-                    N=inter_dim,
-                    K=hidden_dim,
-                    S_r=hidden_dim // 128,
-                    S_c=inter_dim // 128,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
-                    BLOCK_K=block_k,
-                    TRANSPOSE_W=True,
-                )
-                gate, up = gate_up_out.float().chunk(2, dim=-1)
-                sig_g = torch.sigmoid(gate)
-                silu_g = gate * sig_g
-                dsilu_dg = sig_g * (1.0 + gate * (1.0 - sig_g))
-                d_gate = d_mid.float() * up * dsilu_dg
-                d_up = d_mid.float() * silu_g
-                d_gu = torch.cat([d_gate, d_up], dim=-1).to(work_dtype)  # [M_tot, 2I]
-                # dx_sorted = d_gu @ gate_up_proj[e] (`gate_up_proj` has shape [E, 2I, H], TRANSPOSE_W=True!)
-                _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(hidden_dim, block_n))](
-                    d_gu,
-                    gate_up_proj,
-                    gate_up_scale,
-                    dx_sorted,
-                    exp_ids,
-                    tile_starts,
-                    end_offsets,
-                    N=hidden_dim,
-                    K=two_i,
-                    S_r=two_i // 128,
-                    S_c=hidden_dim // 128,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
-                    BLOCK_K=block_k,
-                    TRANSPOSE_W=True,
-                )
+                with torch.cuda.device(d_out.device):
+                    block_m, block_n, block_k = 64, 64, 64
+                    exp_ids, tile_starts = _build_tile_schedule_sync_free(counts, start_offsets, block_m)
+                    n_tiles = exp_ids.shape[0]
+                    # d_mid = dy_weighted @ down_proj[e] (`down_proj` has shape [E, H, I], i.e. [E, K=H, N=I], TRANSPOSE_W=True!)
+                    _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(inter_dim, block_n))](
+                        dy_weighted,
+                        down_proj,
+                        down_scale,
+                        d_mid,
+                        exp_ids,
+                        tile_starts,
+                        end_offsets,
+                        N=inter_dim,
+                        K=hidden_dim,
+                        S_r=hidden_dim // 128,
+                        S_c=inter_dim // 128,
+                        BLOCK_M=block_m,
+                        BLOCK_N=block_n,
+                        BLOCK_K=block_k,
+                        TRANSPOSE_W=True,
+                    )
+                    gate, up = gate_up_out.float().chunk(2, dim=-1)
+                    sig_g = torch.sigmoid(gate)
+                    silu_g = gate * sig_g
+                    dsilu_dg = sig_g * (1.0 + gate * (1.0 - sig_g))
+                    d_gate = d_mid.float() * up * dsilu_dg
+                    d_up = d_mid.float() * silu_g
+                    d_gu = torch.cat([d_gate, d_up], dim=-1).to(work_dtype)  # [M_tot, 2I]
+                    # dx_sorted = d_gu @ gate_up_proj[e] (`gate_up_proj` has shape [E, 2I, H], TRANSPOSE_W=True!)
+                    _fp8_block_grouped_linear_kernel[(n_tiles, triton.cdiv(hidden_dim, block_n))](
+                        d_gu,
+                        gate_up_proj,
+                        gate_up_scale,
+                        dx_sorted,
+                        exp_ids,
+                        tile_starts,
+                        end_offsets,
+                        N=hidden_dim,
+                        K=two_i,
+                        S_r=two_i // 128,
+                        S_c=hidden_dim // 128,
+                        BLOCK_M=block_m,
+                        BLOCK_N=block_n,
+                        BLOCK_K=block_k,
+                        TRANSPOSE_W=True,
+                    )
             else:
                 counts_cpu = counts.tolist()
                 pos = 0

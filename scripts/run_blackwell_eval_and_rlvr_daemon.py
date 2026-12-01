@@ -39,6 +39,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--rlvr-steps", type=int, default=80)
     ap.add_argument("--max-wait-min", type=int, default=140)
+    ap.add_argument(
+        "--run-local-stock-baseline",
+        action="store_true",
+        help="Disabled by default: use cheap API Stock T=1 baselines already embedded in eval_jsonl.",
+    )
     return ap.parse_args()
 
 
@@ -56,9 +61,37 @@ def main() -> None:
 
     t0 = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(args.model_path)
+    min_vram_gib = min(torch.cuda.get_device_properties(i).total_memory / (1024**3) for i in range(2))
+    # Split evenly at layer 24 (`cuda:0=60.9 GiB, cuda:1=60.9 GiB` -> ~18.3 GiB free/GPU on 80 GB H100s!)
+    # Use B=26 on 80 GB GPUs (2 batches for Direct52, >10 GiB free headroom even at T=3!) and B=52 on 96 GB Blackwell.
+    split_l = 24
+    b_direct = 52 if min_vram_gib >= 88.0 else 26
+    b_xhigh = 30 if min_vram_gib >= 88.0 else 25
+    b_hmmt = 30 if min_vram_gib >= 88.0 else 25
+    rlvr_seq_cap = 8192 if min_vram_gib >= 88.0 else 6144
+    rlvr_gen_cap = 1536 if min_vram_gib >= 88.0 else 1024
+
+    deadline_epoch: float | None = None
+    for job_meta_path in (Path("/workspace/JOB.json"), Path("/workspace/eval_job/JOB.json")):
+        if job_meta_path.exists():
+            try:
+                jm = json.loads(job_meta_path.read_text(encoding="utf-8"))
+                if "started_at" in jm and "cap_min" in jm:
+                    deadline_epoch = float(jm["started_at"]) + (float(jm["cap_min"]) - 12.0) * 60.0
+                    break
+            except Exception:
+                pass
+
+    FOUR_ARMS = [
+        ("t2", 2, 0.0),
+        ("t2_cd15", 2, 0.15),
+        ("t3", 3, 0.0),
+        ("t3_cd15", 3, 0.15),
+    ]
+
     pipe_lm = load_qwen4_fp8_pipeline_2gpu(
         args.model_path,
-        split_layer=24,
+        split_layer=split_l,
         dev0="cuda:0",
         dev1="cuda:1",
         ple_device="cpu",
@@ -77,20 +110,24 @@ def main() -> None:
 
     all_items = [json.loads(l) for l in Path(args.eval_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
     direct52_items = [it for it in all_items if it["suite"] == "lcb_v6_medium_direct52"]
-    sft300_items = [it for it in all_items if it["suite"] in ("lcb_v6_medium_direct52", "lcb_v6_hard80")]
+    xhigh_items = [it for it in all_items if it["suite"] != "lcb_v6_medium_direct52"]
 
-    # 1. Immediate same-hardware Stock T=1 Direct52 baseline (~2 min, keeps GPUs 100% utilized while ckpt_0075 syncs!)
-    print("[2gpu-stock-t1] Running same-hardware Stock T=1 Direct52 baseline...", flush=True)
-    evaluate_on_loaded_generator(
-        gen,
-        tok,
-        direct52_items,
-        [("stock_t1_local", 1, 0.0)],
-        out_root / "stock_t1_direct52",
-        ckpt_label="stock_t1",
-        batch_direct=52,
-    )
-    print("[2gpu-stock-t1] Stock T=1 Direct52 complete; checking inbox for Canary-75 & SFT-300 checkpoints!", flush=True)
+    # 1. Never re-run Stock T=1 on rented GPUs when API baselines exist unless explicitly requested
+    if args.run_local_stock_baseline and not (out_root / "stock_t1_direct52" / "paired_scorecard.json").exists():
+        print("[2gpu-stock-t1] Running same-hardware Stock T=1 Direct52 baseline...", flush=True)
+        evaluate_on_loaded_generator(
+            gen,
+            tok,
+            direct52_items,
+            [("stock_t1_local", 1, 0.0)],
+            out_root / "stock_t1_direct52",
+            ckpt_label="stock_t1",
+            batch_direct=b_direct,
+            max_tokens_direct=2048,
+        )
+        print("[2gpu-stock-t1] Stock T=1 Direct52 complete; checking inbox for checkpoints!", flush=True)
+    else:
+        print("[2gpu-stock-t1] Using pre-computed API Stock T=1 baselines (zero GPU baseline time)!", flush=True)
 
     wait_start = time.perf_counter()
     canary_done = False
@@ -104,93 +141,122 @@ def main() -> None:
             print(f"[2gpu-abort] Received ABORT sentinel from SFT pod: {reason}", flush=True)
             return
 
-        # 2. Early Canary-75 pass/fail proof on LCB v6 Medium Direct52 (`52` items in 1 batch!)
+        # 2. Early Canary-75 pass/fail proof on LCB v6 Medium Direct52 (skipped when READY_0300 is already present!)
         c75 = inbox / "ckpt_0075.safetensors"
         c75_json = inbox / "ckpt_0075.json"
-        if not canary_done and c75.exists() and c75_json.exists() and (inbox / "READY_0075").exists():
-            print("[2gpu-canary75] Hot-loading ckpt_0075.safetensors & running LCB Medium Direct52...", flush=True)
+        if not canary_done and not (inbox / "READY_0300").exists() and c75.exists() and c75_json.exists() and (inbox / "READY_0075").exists():
+            print("[2gpu-canary75] Hot-loading ckpt_0075.safetensors & running LCB Medium Direct52 (2x2 LoopCD x {T=2,T=3})...", flush=True)
             actor.load_loop_checkpoint(c75, verify_sha256=True)
             evaluate_on_loaded_generator(
                 gen,
                 tok,
                 direct52_items,
-                [("t2", 2, 0.0), ("t3", 3, 0.0), ("t3_cd15", 3, 0.15)],
+                FOUR_ARMS,
                 out_root / "canary75_direct52",
                 ckpt_label="ckpt_0075",
-                batch_direct=52,
+                batch_direct=b_direct,
+                max_tokens_direct=2048,
             )
             canary_done = True
             print("[2gpu-canary75] Early Direct52 benchmark complete!", flush=True)
 
-        # Keep 2x GPUs productively utilized on Canary-75 HMMT-25 while SFT-300 finishes on H200!
         c300 = inbox / "ckpt_0300.safetensors"
         c300_json = inbox / "ckpt_0300.json"
         if canary_done and not canary_hmmt_done and not (inbox / "READY_0300").exists() and hmmt_items:
-            print("[2gpu-canary75-hmmt] Running Canary-75 HMMT Feb 2025 (T=3) while SFT-300 finishes...", flush=True)
+            print("[2gpu-canary75-hmmt] Running Canary-75 HMMT Feb 2025 while SFT finishes...", flush=True)
             actor.load_loop_checkpoint(c75, verify_sha256=True)
             evaluate_on_loaded_generator(
                 gen,
                 tok,
                 hmmt_items,
-                [("t3", 3, 0.0)],
+                FOUR_ARMS,
                 out_root / "canary75_hmmt25",
                 ckpt_label="ckpt_0075",
-                batch_xhigh=15,
+                batch_xhigh=b_hmmt,
             )
             canary_hmmt_done = True
         if c300.exists() and c300_json.exists() and (inbox / "READY_0300").exists():
-            print("[2gpu-sft300] Hot-loading ckpt_0300.safetensors & running SFT-300 Paired Eval (Direct52 + Hard80)...", flush=True)
+            print("[2gpu-sft300] Hot-loading ckpt_0300.safetensors & running SFT Direct52 across ALL 4 ARMS (t2, t2_cd15, t3, t3_cd15)...", flush=True)
             actor.load_loop_checkpoint(c300, verify_sha256=True)
-            sft_rep = evaluate_on_loaded_generator(
+            evaluate_on_loaded_generator(
                 gen,
                 tok,
-                sft300_items,
-                [("t2", 2, 0.0), ("t3", 3, 0.0), ("t3_cd15", 3, 0.15)],
-                out_root / "sft300_eval",
-                ckpt_label="ckpt_0300",
-                batch_direct=52,
-                batch_xhigh=16,
+                direct52_items,
+                FOUR_ARMS,
+                out_root / "sft300_direct52",
+                ckpt_label="ckpt_0150_sft",
+                batch_direct=b_direct,
+                max_tokens_direct=2048,
             )
 
             if args.rlvr_steps > 0:
-                print(f"[2gpu-rlvr] Starting Stage 2 Co-Resident GSPO RLVR ({args.rlvr_steps} steps)...", flush=True)
-                prompts = [
+                eff_steps = min(int(args.rlvr_steps), 8)
+                all_prompts = [
                     json.loads(l)
                     for l in Path(args.prompts_jsonl).read_text(encoding="utf-8").splitlines()
                     if l.strip()
                 ]
+                fast_prompts = [p for p in all_prompts if p.get("qwen_effort") in ("direct", "low")]
+                prompts = fast_prompts if len(fast_prompts) >= 16 else all_prompts
+                print(
+                    f"[2gpu-rlvr] Starting Stage 2 Co-Resident GSPO RLVR ({eff_steps} steps on {len(prompts)} fast direct/low prompts)...",
+                    flush=True,
+                )
                 final_rlvr_ckpt = run_rlvr_on_loaded_actor(
                     actor,
                     gen,
                     tok,
                     prompts,
                     out_root / "rlvr_v1",
-                    steps=args.rlvr_steps,
+                    steps=eff_steps,
+                    max_gen_tokens=rlvr_gen_cap,
+                    max_seq_len=rlvr_seq_cap,
                 )
-                print(f"[2gpu-final] Evaluating RLVR ({final_rlvr_ckpt.name}) across ALL 222 Hard Suite items...", flush=True)
+                print(f"[2gpu-final-direct] Evaluating RLVR ({final_rlvr_ckpt.name}) on Direct52 across ALL 4 ARMS (t2, t2_cd15, t3, t3_cd15)...", flush=True)
                 actor.load_loop_checkpoint(final_rlvr_ckpt, verify_sha256=True)
                 evaluate_on_loaded_generator(
                     gen,
                     tok,
-                    all_items,
-                    [("t2", 2, 0.0), ("t3", 3, 0.0), ("t3_cd15", 3, 0.15)],
-                    out_root / "rlvr_final_eval",
+                    direct52_items,
+                    FOUR_ARMS,
+                    out_root / "rlvr_direct52",
                     ckpt_label=str(final_rlvr_ckpt.name),
-                    batch_direct=52,
-                    batch_xhigh=16,
+                    batch_direct=b_direct,
+                    max_tokens_direct=2048,
                 )
+
+                rem_min = ((deadline_epoch - time.time()) / 60.0) if deadline_epoch is not None else 999.0
+                if rem_min >= 42.0 and not canary_done and c75.exists() and c75_json.exists():
+                    print(
+                        f"[2gpu-canary75-post] {rem_min:.1f}m left before safety deadline; running Canary-75 Direct52 across ALL 4 ARMS...",
+                        flush=True,
+                    )
+                    actor.load_loop_checkpoint(c75, verify_sha256=True)
+                    evaluate_on_loaded_generator(
+                        gen,
+                        tok,
+                        direct52_items,
+                        FOUR_ARMS,
+                        out_root / "canary75_direct52",
+                        ckpt_label="ckpt_0075",
+                        batch_direct=b_direct,
+                        max_tokens_direct=2048,
+                    )
+                else:
+                    print(
+                        f"[2gpu-budget-guard] {rem_min:.1f}m remaining before safety deadline; completing cleanly (rc=0)!",
+                        flush=True,
+                    )
             else:
-                # Evaluate remaining suites on SFT-300 if RLVR disabled
-                rem_items = [it for it in all_items if it["suite"] not in ("lcb_v6_medium_direct52", "lcb_v6_hard80")]
                 evaluate_on_loaded_generator(
                     gen,
                     tok,
-                    rem_items,
-                    [("t2", 2, 0.0), ("t3", 3, 0.0), ("t3_cd15", 3, 0.15)],
-                    out_root / "sft300_remaining_eval",
-                    ckpt_label="ckpt_0300",
-                    batch_direct=52,
-                    batch_xhigh=16,
+                    xhigh_items,
+                    FOUR_ARMS,
+                    out_root / "sft300_xhigh_eval",
+                    ckpt_label="ckpt_0150_sft",
+                    batch_xhigh=b_xhigh,
+                    max_tokens_xhigh=10240,
                 )
 
             print("[2gpu-complete] All evaluation and Stage 2 RLVR tasks finished cleanly!", flush=True)

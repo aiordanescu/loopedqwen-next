@@ -17,22 +17,51 @@ Instead of duplicating base weights, **Looped `Qwen3.8-Flash-Next`** keeps 100% 
 
 Our primary **Merged Adapter** ([`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) `ckpt_final.safetensors`, `268 MB`) freezes 100% of `@superalesha`'s 1,200-step SFT + 200-step GSPO RLVR recurrence scaffold (`workspace_entry`, 16 `cross_pass_mixers`, pass-delta gates, and `dflash` bridges) and applies a 24-step continual merge in the Core `L16..31` + Coda `L32..39` LoRA subspace (`L40..47` frozen beneath `lm_head`), combining verified `Direct` code supervision with online `<think>` teacher-KL retention.
 
-Every runtime and exporter in this repo supports **both** checkpoint formats (`version: 3` `alesha_v3` and `looped-qwen4-exp-v1`) bit-for-bit (`15 / 15` `pytest`).
+Every runtime and exporter in this repo supports **both** checkpoint formats (`version: 3` `alesha_v3` and `looped-qwen4-exp-v1`) bit-for-bit (`18 / 18` `pytest`).
 
 ---
 
-## Try It Out (Quickstart)
+## Try It Out (One Command)
 
-### 1. Serve on NVIDIA GPU with `vLLM 0.34+` (`1× H200` @ `557 tok/s` or `2× GPU`)
+### 1. Apple Silicon Mac (`64 GB+` Unified Memory — Browser Chat UI + OpenAI API)
 
-`Qwen3.8-Flash-Next-FP8` uses `vLLM 0.34+` (`cu130` wheel) with `--engram-config '{"cpu_offload": true}'` so the `51.2 GiB` PLE table streams from pinned host RAM while the `122 GiB` FP8 MoE + CUDA Graphs sit in GPU HBM. Installing `loopedqwen-next` registers the `vLLM` plugin and **automatically downloads [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (`T = 2`) by default**:
+Auto-detects your Mac's RAM (`64–95 GB` $\rightarrow$ `3.3-bpw` `~54 GB` RAM; `96–191 GB` $\rightarrow$ `4.7-bpw` `~75 GB` RAM; `192 GB+` $\rightarrow$ `8-bit` `~138 GB` RAM — with the `32 GB` 3-gram PLE table SSD-mmapped so it uses **0 GB of RAM**), reuses any existing `Qwen3.8-Flash-Next` MLX pack in `~/.mlx-serve/models` or `~/.cache/huggingface/hub` with **0 GB re-downloaded**, sets up an isolated `MLX` runtime (`0` PyTorch needed), downloads the `268 MB` Merged Adapter (`T=2`), and opens a local Browser Chat UI + OpenAI `/v1` server at `http://127.0.0.1:11235`:
 
 ```bash
-# 1. Install vLLM 0.34+ (CUDA 13 wheel) + loopedqwen-next plugin
-pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0"
-pip install "git+https://github.com/jasontitus/loopedqwen-next.git"
+curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_mac.sh | bash
+```
 
-# 2. Launch OpenAI-compatible server (auto-downloads Merged Adapter at T=2)
+* **Want a one-shot terminal smoke test (`<think>` + `tok/s`) or interactive terminal chat instead?**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_mac.sh | bash -s -- --test
+  # Or anytime after installing:
+  ~/.local/bin/looped-qwen-next          # Start Web Chat UI + OpenAI API (:11235)
+  ~/.local/bin/looped-qwen-next chat     # Interactive terminal REPL
+  ~/.local/bin/looped-qwen-next test     # One-shot <think> benchmark prompt
+  ```
+
+### 2. NVIDIA GPU (`CUDA` + `vLLM 0.34+` — `557 tok/s` on `1× H200`, `2× 80 GB+`, or `NVFP4`)
+
+Auto-detects your GPU count & VRAM (`1× H200/B200` FP8 `TP=1`, `2× 80 GB+` FP8 `TP=2`, or `1× 80 GB+` / `2× 48 GB` NVFP4), installs `vLLM 0.34.0` (`cu130` wheel) + our zero-fork `loopedqwen-next` plugin, pre-caches `ckpt_final.safetensors` (`T=2`), writes `~/.local/bin/looped-qwen-next-cuda`, and launches `vllm serve` (`--engram-config '{"cpu_offload": true}'`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_cuda.sh | bash
+```
+
+* **Or run a one-command self-contained CUDA smoke test (starts server, runs prompt + `tok/s`, exits):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_cuda.sh | bash -s -- --test
+  ```
+
+<details>
+<summary><b>Manual Step-by-Step Setup (`vLLM`, `Strata`, Pre-Folded `MLX` Sidecars, & 2-GPU PyTorch)</b></summary>
+
+#### Manual `vLLM 0.34+` Install
+
+```bash
+pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0"
+pip install --no-deps "git+https://github.com/jasontitus/loopedqwen-next.git"
+
 vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
   --hf-overrides '{"architectures": ["LoopedQwen4ExpForCausalLM"]}' \
   --engram-config '{"cpu_offload": true}' \
@@ -41,49 +70,26 @@ vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
   --max-num-seqs 24 \
   --max-model-len 26624
 
-# 3. Send a test prompt (<think> or --direct)
 python scripts/quickstart_try.py --base-url http://127.0.0.1:8000/v1
 ```
 
-* **Already running `@superalesha`'s [`Strata`](https://github.com/alesha-pro/Strata) (`vllm-looped-qwen38` or C++ `strata`)?** Zero code changes needed — our `ckpt_final.safetensors` + `ckpt_final.json` (`T=2` default, `dflash_bridges.*` preserved) is 100% drop-in compatible:
+* **Already running `@superalesha`'s [`Strata`](https://github.com/alesha-pro/Strata)?** Our `ckpt_final.safetensors` + `ckpt_final.json` (`T=2` default, `dflash_bridges.*` preserved) is 100% drop-in compatible:
   ```bash
   hf download sliderforthewin/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json --local-dir ./merged_loop
   VLLM_LOOPED_CKPT=./merged_loop/ckpt_final.safetensors vllm serve Qwen/Qwen3.8-Flash-Next-FP8 ...
   ```
 
-### 2. Apple Silicon Mac (`MLX` / `mlx-serve` — Zero PyTorch Needed)
+#### Pre-Folded BF16 `MLX` Sidecars (`132 MB`, Zero PyTorch)
 
-Pre-folded BF16 sidecar bundles (`131.8 MB` for `T=2`, `157.1 MB` for `T=3` — all pass/horizon gates, `tanh(g_state)`, RMSNorm offsets, and `(A^T, B_eff^T)` LoRAs pre-folded) are ready to download directly from Hugging Face with **zero PyTorch dependency**:
-
-```bash
-# Download the 132 MB pre-folded BF16 T=2 sidecar directly
-hf download sliderforthewin/Looped-Qwen3.8-Flash-Next \
-  --include "mlx/default_t2/*" \
-  --local-dir ./Looped-Qwen3.8-Flash-Next-MLX
-```
-
-To wire the sidecar into any `MLX` `qwen4_exp` port in ~15 lines, use the zero-PyTorch [`MlxLoopedQwen4Adapter`](src/looped_qwen_next/mlx_sidecar.py) helper (`mlx.core` native):
+Pre-folded BF16 sidecar bundles (`mlx/default_t2` at `131.8 MB`, `mlx/default_t3` at `157.1 MB`) are also available for embedding into custom `MLX` engines via [`MlxLoopedQwen4Adapter`](src/looped_qwen_next/mlx_sidecar.py):
 
 ```python
 from looped_qwen_next.mlx_sidecar import MlxLoopedQwen4Adapter
 
-# Auto-downloads `mlx/default_t2` (131.8 MB BF16) from Hugging Face if not cached locally
 loop = MlxLoopedQwen4Adapter.from_pretrained("sliderforthewin/Looped-Qwen3.8-Flash-Next", variant="default_t2")
-
-# 1. Prelude L0..15 once -> anchor ([B, S, 10240])
-# 2. Core Pass 0 L16..31 once (cache slot 0) -> s_0 (s_prev = s_0)
-# 3. Extra pass p = 1 .. loop.num_passes - 1 (cache slot p):
-#      h = loop.apply_workspace_entry(p, anchor, s_prev)
-#      for lid in range(loop.core_start, loop.core_end):
-#          h = loop.apply_mixer(p, lid, h, s_prev)
-#          h = run_qwen4_layer_with_lora(lid, h, slot=p, lora_fn=lambda subk, x, y: loop.apply_core_lora(p, lid, subk, x, y))
-#      s_prev = h
-# 4. Coda L32..47 once (with loop.apply_coda_lora(lid, subk, x, y) on L32..39) -> hyper_connection_mixer -> lm_head
 ```
 
-*(Want a custom pass count `T=4` or to export a local checkpoint? Run `python scripts/export_mlx_serve_loop.py --out-dir ./mlx_custom --num-passes 4`.)*
-
-### 3. PyTorch 2-GPU Cached Hybrid KV+GDN+PLE Engine (`infer_cache.py`)
+#### PyTorch 2-GPU Cached Hybrid KV+GDN+PLE Engine (`infer_cache.py`)
 
 ```python
 from looped_qwen_next import LoopedQwen4Exp
@@ -93,6 +99,8 @@ base_lm = load_qwen4_fp8_pipeline_2gpu("Qwen/Qwen3.8-Flash-Next-FP8", ple_device
 model = LoopedQwen4Exp.from_checkpoint(base_lm).eval()  # auto-downloads Merged Adapter (T=2)
 gen = BatchedLoopedKVGenerator(model)
 ```
+
+</details>
 
 ---
 
@@ -124,12 +132,14 @@ See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/f
 git clone https://github.com/jasontitus/loopedqwen-next.git
 cd loopedqwen-next
 pip install -e ".[dev]"
-pytest tests/test_loop_invariants_and_bptt.py -v   # 15/15 unit & bit-exact dual-format roundtrip tests
+pytest tests/ -v   # 18/18 unit, MLX runtime, & bit-exact dual-format roundtrip tests
 ```
 
+* `install_mac.sh` / `install_cuda.sh` — One-command Apple Silicon (`MLX` + Web Chat UI + OpenAI `/v1`) & NVIDIA (`vLLM 0.34+`) installers
+* `mlx_flash/` & `scripts/{serve_mlx.py,run_mlx.py}` — Self-contained Apple Silicon `qwen4_exp` `MLX` runtime, MTP speculative decoding, and Browser Chat UI server
 * `src/looped_qwen_next/` — `loop_math.py`, `model.py`, `mlx_sidecar.py` (zero-PyTorch `MLX` helper), `h200_kernels.py`, `anchor_store.py`, `infer_cache.py`
 * `vllm_looped_qwen4_exp/` — Out-of-tree `vLLM 0.34+` V1 Hybrid-Cache + PLE CPU-offload plugin (`TP=1, 2` & CUDA-Graph hot-reload safe)
-* `scripts/quickstart_try.py` — One-command OpenAI-compatible client for `vLLM` & `mlx-serve`
+* `scripts/quickstart_try.py` — One-command OpenAI-compatible client for `vLLM` & `MLX` servers
 * `scripts/export_mlx_serve_loop.py` — Pre-folding BF16 `MLX` / `mlx-serve` sidecar exporter
 * `scripts/` — `run_option2_continual_merge.py`, `eval_gate2_vllm_h200.py`, `train_fp8_sft.py`, `train_fp8_rlvr.py`, `eval_vllm_paired.py`
 

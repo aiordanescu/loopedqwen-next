@@ -22,6 +22,15 @@ h200 = [
     "triton>=3.1.0",
     "accelerate>=1.2.0",
 ]
+mlx = [
+    "mlx>=0.32.0",
+    "mlx-lm>=0.31.0",
+    "huggingface-hub>=0.26.0",
+    "hf-transfer>=0.1.8",
+    "safetensors>=0.4.5",
+    "transformers>=4.55.0",
+    "numpy>=1.26.0",
+]
 dev = [
     "pytest>=8.0.0",
     "httpx>=0.27.0",
@@ -31,7 +40,7 @@ dev = [
 looped_qwen4_exp = "vllm_looped_qwen4_exp:register"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/looped_qwen_next", "vllm_looped_qwen4_exp"]
+packages = ["src/looped_qwen_next", "vllm_looped_qwen4_exp", "mlx_flash"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

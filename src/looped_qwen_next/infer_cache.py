@@ -648,7 +648,10 @@ def forward_from_anchor_pipeline(
         p_eff, r_eff = lcfg.pass_indices(p, T)
         anc_d = anchor_h.detach().to(entry_dev)
         sp_d = s_prev.to(entry_dev)
-        if use_ckpt:
+        we_has_grad = anc_d.requires_grad or sp_d.requires_grad or any(
+            prm.requires_grad for prm in loop_model.workspace_entry.parameters()
+        )
+        if use_ckpt and we_has_grad:
             x_p = grad_checkpoint(
                 lambda a_in, s_in, _pe=p_eff, _re=r_eff: loop_model.workspace_entry(
                     a_in, s_in, _pe, _re, zero_gates=zero_gates, anchor_only=anchor_only
@@ -673,7 +676,10 @@ def forward_from_anchor_pipeline(
                 if not is_core_exit and p < T - 1:
                     next_taps[lid] = h_cur
                 mix_mod = loop_model.cross_pass_mixers[str(lid)]
-                if use_ckpt:
+                mix_has_grad = h_cur.requires_grad or mp.requires_grad or any(
+                    prm.requires_grad for prm in mix_mod.parameters()
+                )
+                if use_ckpt and mix_has_grad:
                     h_cur = grad_checkpoint(
                         lambda xi, mi, _mm=mix_mod, _pe=p_eff, _re=r_eff: _mm(
                             xi, mi, _pe, _re, zero_gates=zero_gates, anchor_only=anchor_only

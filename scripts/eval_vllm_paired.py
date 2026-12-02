@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -118,6 +120,9 @@ def _grade_single(args: Tuple[Dict[str, Any], str, int, int, str, float, int, Di
         "qwen_effort": item["qwen_effort"],
         "stock_t1_passed": item.get("stock_t1_passed"),
         "stock_t1_tokens": item.get("stock_t1_tokens"),
+        "alesha_t2_passed": item.get("alesha_t2_passed"),
+        "alesha_t2_tokens": item.get("alesha_t2_tokens"),
+        "sft_v21_t3_passed": item.get("sft_v21_t3_passed"),
         "passed": passed,
         "tests_ok": ok,
         "mode_ok": mode_ok,
@@ -153,6 +158,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--batch-xhigh", type=int, default=16)
     ap.add_argument("--max-tokens-direct", type=int, default=4096)
     ap.add_argument("--max-tokens-xhigh", type=int, default=20480)
+    ap.add_argument("--temperature-xhigh", type=float, default=0.6)
     ap.add_argument("--split-layer", type=int, default=24)
     ap.add_argument("--grade-workers", type=int, default=16)
     return ap.parse_args()
@@ -170,6 +176,7 @@ def evaluate_on_loaded_generator(
     batch_xhigh: int = 16,
     max_tokens_direct: int = 4096,
     max_tokens_xhigh: int = 20480,
+    temperature_xhigh: float = 0.6,
     grade_workers: int = 16,
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -245,13 +252,14 @@ def evaluate_on_loaded_generator(
                 key=lambda idx: len(prompt_ids_all[idx]),
             )
 
-            # 1. Greedy Direct batches (`temperature=0.0`, `max_tokens=max_tokens_direct`)
+            # 1. Greedy Direct batches (`temperature=0.0`, `max_tokens=eff_max_direct`)
             for b0 in range(0, len(s_direct), batch_direct):
                 sub_idx = s_direct[b0 : b0 + batch_direct]
                 sub_prompts = [prompt_ids_all[i] for i in sub_idx]
+                eff_max_d = max(int(items[i].get("max_tokens_suite", max_tokens_direct)) for i in sub_idx)
                 print(
                     f"[eval:{arm_name}:{sname}] Direct batch {b0 // batch_direct + 1} "
-                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, max_tok={max_tokens_direct}, instance={hw['instance_type']})",
+                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, max_tok={eff_max_d}, instance={hw['instance_type']})",
                     flush=True,
                 )
                 tb = time.perf_counter()
@@ -260,7 +268,7 @@ def evaluate_on_loaded_generator(
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
                     loop_cd_ref=cd_ref,
-                    max_new_tokens=max_tokens_direct,
+                    max_new_tokens=eff_max_d,
                     temperature=0.0,
                     seed=42,
                 )
@@ -272,13 +280,14 @@ def evaluate_on_loaded_generator(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-            # 2. Thinking (`xhigh`) batches (`temperature=0.6, top_p=0.95, top_k=20`), sorted by prompt length
+            # 2. Thinking (`xhigh`) batches (`temperature=temperature_xhigh`), sorted by prompt length
             for b0 in range(0, len(s_xhigh), batch_xhigh):
                 sub_idx = s_xhigh[b0 : b0 + batch_xhigh]
                 sub_prompts = [prompt_ids_all[i] for i in sub_idx]
+                eff_max_x = max(int(items[i].get("max_tokens_suite", max_tokens_xhigh)) for i in sub_idx)
                 print(
                     f"[eval:{arm_name}:{sname}] xhigh batch {b0 // batch_xhigh + 1}/{math.ceil(len(s_xhigh)/max(1,batch_xhigh))} "
-                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, max_tok={max_tokens_xhigh}, instance={hw['instance_type']})",
+                    f"({len(sub_idx)} items, T={num_t}, omega={cd_omega}, ref={cd_ref}, temp={temperature_xhigh}, max_tok={eff_max_x}, instance={hw['instance_type']})",
                     flush=True,
                 )
                 tb = time.perf_counter()
@@ -287,8 +296,8 @@ def evaluate_on_loaded_generator(
                     num_passes=num_t,
                     loop_cd_omega=cd_omega,
                     loop_cd_ref=cd_ref,
-                    max_new_tokens=max_tokens_xhigh,
-                    temperature=0.6,
+                    max_new_tokens=eff_max_x,
+                    temperature=temperature_xhigh,
                     top_p=0.95,
                     top_k=20,
                     seed=42 + b0,
@@ -375,6 +384,24 @@ def evaluate_on_loaded_generator(
                 "stock_t1_mean_tokens": round(stock_mean, 1) if stock_mean is not None else None,
                 "mean_token_delta_vs_stock_t1": round(mean_comp - stock_mean, 1) if stock_mean is not None else None,
             }
+            if any(r.get("alesha_t2_passed") is not None for r in sub):
+                p_al = sum(1 for r in sub if r.get("alesha_t2_passed"))
+                w_al = sum(1 for r in sub if r["passed"] and not r.get("alesha_t2_passed"))
+                l_al = sum(1 for r in sub if (not r["passed"]) and r.get("alesha_t2_passed"))
+                al_toks = [int(r["alesha_t2_tokens"]) for r in sub if r.get("alesha_t2_tokens") is not None]
+                al_mean = (sum(al_toks) / len(al_toks)) if al_toks else None
+                by_suite[sname].update(
+                    {
+                        "alesha_t2_passed": p_al,
+                        "alesha_t2_acc": round(p_al / max(1, n), 4),
+                        "delta_pp_vs_alesha_t2": round(100.0 * (p - p_al) / max(1, n), 2),
+                        "flips_alesha_fail_to_ours_pass": w_al,
+                        "flips_alesha_pass_to_ours_fail": l_al,
+                        "mcnemar_p_vs_alesha_t2": round(mcnemar_exact_pvalue(w_al, l_al), 5),
+                        "alesha_t2_mean_tokens": round(al_mean, 1) if al_mean is not None else None,
+                        "mean_token_delta_vs_alesha_t2": round(mean_comp - al_mean, 1) if al_mean is not None else None,
+                    }
+                )
 
         arm_cost = round((gen_wall / 3600.0) * hw["hourly_rate_usd"], 4) if hw["hourly_rate_usd"] > 0 else None
         full_report["arms"][arm_name] = {
@@ -455,6 +482,7 @@ def main() -> None:
         batch_xhigh=args.batch_xhigh,
         max_tokens_direct=args.max_tokens_direct,
         max_tokens_xhigh=args.max_tokens_xhigh,
+        temperature_xhigh=args.temperature_xhigh,
         grade_workers=args.grade_workers,
     )
 

@@ -76,16 +76,29 @@ LCB_IMPORTS = (
 
 
 def run_py_sandboxed(code: str, stdin_data: str = "", timeout_s: float = 6.0) -> Tuple[bool, str, str]:
-    argv = [sys.executable, "-I", "-c", code]
-    if sys.platform == "darwin":
-        argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
+    tmp_path: Optional[str] = None
     try:
+        if len(code) > 65536:
+            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+                tf.write(code)
+                tmp_path = tf.name
+            argv = [sys.executable, "-I", tmp_path]
+        else:
+            argv = [sys.executable, "-I", "-c", code]
+        if sys.platform == "darwin":
+            argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
         proc = subprocess.run(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
         return proc.returncode == 0, proc.stdout, (proc.stderr or "")[-400:]
     except subprocess.TimeoutExpired:
         return False, "", "timeout"
     except Exception as exc:
         return False, "", str(exc)[:200]
+    finally:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink()
+            except Exception:
+                pass
 
 
 def norm_lines(s: str) -> List[str]:

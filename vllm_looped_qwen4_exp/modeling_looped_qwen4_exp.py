@@ -14,11 +14,13 @@ Key capabilities for H200 Stage 2 RLVR & Phase 5 Evaluation:
 
 from __future__ import annotations
 
+import gc
+import inspect
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import safetensors.torch as st_torch
 import torch
@@ -176,6 +178,9 @@ def _normalize_vllm_ckpt_tensors(
     return out
 
 
+DEFAULT_VLLM_HF_CKPT = "sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors"
+
+
 def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
     text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
     raw = (
@@ -188,7 +193,13 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
     if not isinstance(raw, dict):
         raw = dict(raw)
 
-    raw_ckpt = os.environ.get("VLLM_LOOPED_CKPT") or raw.get("ckpt_path")
+    env_ckpt = os.environ.get("VLLM_LOOPED_CKPT")
+    if env_ckpt is not None and env_ckpt.strip():
+        raw_ckpt = env_ckpt.strip()
+    elif "ckpt_path" in raw and raw["ckpt_path"] is not None:
+        raw_ckpt = str(raw["ckpt_path"]).strip()
+    else:
+        raw_ckpt = DEFAULT_VLLM_HF_CKPT
     ckpt_path, meta_path = resolve_vllm_ckpt_spec(raw_ckpt)
     meta: dict = {}
     if meta_path and meta_path.is_file():
@@ -277,20 +288,39 @@ def share_qwen4_decoder_layer_weights(dst_layer: nn.Module, src_layer: nn.Module
     """
     dst_layer.attn_hyper_connection = src_layer.attn_hyper_connection
     dst_layer.mlp_hyper_connection = src_layer.mlp_hyper_connection
-    dst_layer.ple = src_layer.ple
+    if hasattr(src_layer, "ple"):
+        dst_layer.ple = src_layer.ple
 
     # Share routed FP8 experts (`2.51 GiB/layer`), router, and shared_expert_gate by reference;
     # keep `dst_layer.mlp.shared_expert` container distinct so pass-specific LoRAs attach cleanly!
-    dst_layer.mlp.experts = src_layer.mlp.experts
-    dst_layer.mlp.gate = src_layer.mlp.gate
-    dst_layer.mlp.shared_expert_gate = src_layer.mlp.shared_expert_gate
-    if hasattr(src_layer.mlp.shared_expert, "gate_up_proj"):
-        dst_layer.mlp.shared_expert.gate_up_proj = src_layer.mlp.shared_expert.gate_up_proj
-        dst_layer.mlp.shared_expert.down_proj = src_layer.mlp.shared_expert.down_proj
-    else:
-        dst_layer.mlp.shared_expert.gate_proj = src_layer.mlp.shared_expert.gate_proj
-        dst_layer.mlp.shared_expert.up_proj = src_layer.mlp.shared_expert.up_proj
-        dst_layer.mlp.shared_expert.down_proj = src_layer.mlp.shared_expert.down_proj
+    if hasattr(src_layer.mlp, "experts"):
+        dst_exp = getattr(dst_layer.mlp, "experts", None)
+        src_exp = src_layer.mlp.experts
+        already_shared_routed = (
+            dst_exp is not None
+            and dst_exp is not src_exp
+            and getattr(dst_exp, "routed_experts", None) is getattr(src_exp, "routed_experts", object())
+        )
+        if not already_shared_routed:
+            dst_layer.mlp.experts = src_exp
+    if hasattr(src_layer.mlp, "gate"):
+        dst_layer.mlp.gate = src_layer.mlp.gate
+        dst_exp = getattr(dst_layer.mlp, "experts", None)
+        if dst_exp is not None and dst_exp is not getattr(src_layer.mlp, "experts", None) and hasattr(dst_exp, "gate"):
+            dst_exp.gate = dst_layer.mlp.gate
+    if hasattr(src_layer.mlp, "shared_expert_gate"):
+        dst_layer.mlp.shared_expert_gate = src_layer.mlp.shared_expert_gate
+        dst_exp = getattr(dst_layer.mlp, "experts", None)
+        if (
+            dst_exp is not None
+            and dst_exp is not getattr(src_layer.mlp, "experts", None)
+            and getattr(dst_exp, "shared_expert_gate", None) is not None
+        ):
+            dst_exp.shared_expert_gate = dst_layer.mlp.shared_expert_gate
+    if hasattr(src_layer.mlp, "shared_expert") and hasattr(dst_layer.mlp, "shared_expert"):
+        for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj", "expert_gate"):
+            if hasattr(src_layer.mlp.shared_expert, attr):
+                setattr(dst_layer.mlp.shared_expert, attr, getattr(src_layer.mlp.shared_expert, attr))
 
     if getattr(src_layer, "layer_type", None) == "linear_attention" or hasattr(src_layer, "linear_attn"):
         dst_la, src_la = dst_layer.linear_attn, src_layer.linear_attn
@@ -302,8 +332,8 @@ def share_qwen4_decoder_layer_weights(dst_layer: nn.Module, src_layer: nn.Module
         for attr in ("qkv_proj", "q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm", "rotary_emb"):
             if hasattr(src_sa, attr):
                 setattr(dst_sa, attr, getattr(src_sa, attr))
-        if hasattr(src_sa, "indexer") and hasattr(dst_sa, "indexer"):
-            for iattr in ("index_qk_proj", "q_layernorm", "k_layernorm"):
+        if hasattr(src_sa, "indexer") and src_sa.indexer is not None and hasattr(dst_sa, "indexer") and dst_sa.indexer is not None:
+            for iattr in ("index_qk_proj", "q_layernorm", "k_layernorm", "rotary_emb"):
                 if hasattr(src_sa.indexer, iattr):
                     setattr(dst_sa.indexer, iattr, getattr(src_sa.indexer, iattr))
 
@@ -722,18 +752,37 @@ class LoopedQwen4ExpController(nn.Module):
         return self.final_mixer(stream_h)
 
 
+def _import_vllm_qwen4_exp_module():
+    """Import real `vLLM 0.34+` `vllm.models.qwen4_exp.{nvidia,amd}.model` or fallback `vllm.model_executor.models.qwen4_exp`."""
+    try:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_rocm():
+            from vllm.models.qwen4_exp.amd import model as vllm_q4  # type: ignore
+        else:
+            from vllm.models.qwen4_exp.nvidia import model as vllm_q4  # type: ignore
+        return vllm_q4
+    except Exception:
+        from vllm.model_executor.models import qwen4_exp as vllm_q4  # type: ignore
+
+        return vllm_q4
+
+
 # Lazy vLLM model subclass factory so importing `vllm_looped_qwen4_exp` in unit tests works even on macOS without vLLM!
 def _define_vllm_classes():
     try:
         from vllm.config import VllmConfig
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
-        from vllm.model_executor.models import qwen4_exp as vllm_q4
+        from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+
+        vllm_q4 = _import_vllm_qwen4_exp_module()
     except Exception:
         return None, None
 
-    BaseCausalLM = getattr(vllm_q4, "Qwen4ExpForCausalLM", None)
+    BaseCausalLM = getattr(vllm_q4, "Qwen4ExpForCausalLM", None) or getattr(vllm_q4, "Qwen4ExpForCausalLMBase", None)
     BaseCondGen = getattr(vllm_q4, "Qwen4ExpForConditionalGeneration", None)
     DecoderLayerCls = getattr(vllm_q4, "Qwen4ExpDecoderLayer", None) or getattr(vllm_q4, "Qwen4ExpTextDecoderLayer", None)
+    ignored_missing_suffixes = getattr(vllm_q4, "_QWEN4_EXP_IGNORED_MISSING_SUFFIXES", None)
     if BaseCausalLM is None or DecoderLayerCls is None:
         return None, None
 
@@ -743,20 +792,74 @@ def _define_vllm_classes():
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
 
-        n_extra = max(1, rcfg.num_passes - 1)
-        extra_lists = [
-            nn.ModuleList(
-                [
-                    DecoderLayerCls(
-                        vllm_config=vllm_config,
-                        layer_idx=lid,
-                        prefix=f"{prefix}.loop_pass_{p}.layers.{lid}",
-                    )
-                    for lid in range(rcfg.core_start, rcfg.core_end)
-                ]
-            )
-            for p in range(1, n_extra + 1)
-        ]
+        layer_sig = inspect.signature(DecoderLayerCls.__init__)
+        try:
+            from vllm.model_executor.models import qwen3_next as _qwen3_next_mod
+        except Exception:
+            _qwen3_next_mod = None
+
+        n_extra = max(1, rcfg.num_passes - 1) if rcfg.num_passes > 1 else 0
+        extra_lists: List[nn.ModuleList] = []
+        for p in range(1, n_extra + 1):
+            pass_tag = chr(ord("a") + p)
+            pass_layers = nn.ModuleList()
+            for lid in range(rcfg.core_start, rcfg.core_end):
+                extra_prefix = f"{prefix}.loop_pass_{pass_tag}.layers.{lid}"
+                lkw: Dict[str, Any] = {"prefix": extra_prefix}
+                if "vllm_config" in layer_sig.parameters:
+                    lkw["vllm_config"] = vllm_config
+                if "config" in layer_sig.parameters:
+                    lkw["config"] = getattr(trunk, "config", text_cfg)
+                if "layer_idx" in layer_sig.parameters:
+                    lkw["layer_idx"] = lid
+                if "layer_type" in layer_sig.parameters:
+                    lkw["layer_type"] = text_cfg.layer_types[lid]
+                if "topk_indices_buffer" in layer_sig.parameters:
+                    lkw["topk_indices_buffer"] = getattr(trunk, "topk_indices_buffer", None)
+
+                src_experts = getattr(getattr(trunk.layers[lid], "mlp", None), "experts", None)
+                reuse_runner = (
+                    _qwen3_next_mod is not None
+                    and hasattr(_qwen3_next_mod, "FusedMoEFactory")
+                    and src_experts is not None
+                    and hasattr(src_experts, "routed_experts")
+                    and hasattr(src_experts, "router")
+                    and hasattr(src_experts, "moe_config")
+                )
+                if reuse_runner:
+                    orig_factory = _qwen3_next_mod.FusedMoEFactory
+
+                    def _shared_moe_factory(*_a, _se=src_experts, **f_kw):
+                        return type(_se)(
+                            layer_name=f_kw["prefix"],
+                            moe_config=_se.moe_config,
+                            router=_se.router,
+                            routed_experts=_se.routed_experts,
+                            enable_dbo=_se.enable_dbo,
+                            gate=f_kw.get("gate"),
+                            shared_experts=f_kw.get("shared_experts"),
+                            shared_expert_gate=f_kw.get("shared_expert_gate"),
+                            routed_input_transform=_se.routed_input_transform,
+                            routed_output_transform=_se.routed_output_transform,
+                            routed_scaling_factor=_se.routed_scaling_factor,
+                        )
+
+                    _qwen3_next_mod.FusedMoEFactory = _shared_moe_factory
+                    try:
+                        dst_layer = DecoderLayerCls(**lkw)
+                    finally:
+                        _qwen3_next_mod.FusedMoEFactory = orig_factory
+                else:
+                    dst_layer = DecoderLayerCls(**lkw)
+
+                # Share 2.51 GiB 512-expert buffers immediately one layer at a time so 1x H200 never spikes +40 GiB!
+                share_qwen4_decoder_layer_weights(dst_layer, trunk.layers[lid])
+                pass_layers.append(dst_layer)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            extra_lists.append(pass_layers)
+
         dev = next(trunk.parameters()).device
         dt = vllm_config.model_config.dtype
         # Defer ckpt attachment until AFTER load_weights() so base parameter qualnames stay intact during loading!
@@ -776,39 +879,177 @@ def _define_vllm_classes():
         owner._loop_weights_bound = False
 
         orig_trunk_forward = trunk.forward
+        layer_fwd_params = set(inspect.signature(trunk.layers[0].forward).parameters)
+        uses_deferred_hc = "prev_block_output" in layer_fwd_params and "prev_injection" in layer_fwd_params
+        has_ple_prefetch = hasattr(trunk, "_start_layer_ple_prefetch")
+
+        def _call_layer_deferred(layer_mod: nn.Module, h: torch.Tensor, bo, inj, positions: torch.Tensor, ple_toks, qsl, ng_ctx):
+            if uses_deferred_hc:
+                return layer_mod(
+                    hidden_states=h,
+                    prev_block_output=bo,
+                    prev_injection=inj,
+                    positions=positions,
+                    input_ids=ple_toks,
+                    query_start_loc=qsl,
+                    ngram_context=ng_ctx,
+                )
+            kw: Dict[str, Any] = {"positions": positions, "hidden_states": h}
+            if "ple_input_ids" in layer_fwd_params:
+                kw["ple_input_ids"] = ple_toks
+            elif "input_ids" in layer_fwd_params:
+                kw["input_ids"] = ple_toks
+            out = layer_mod(**kw)
+            if isinstance(out, tuple):
+                if len(out) == 2 and out[1] is not None and isinstance(out[1], torch.Tensor):
+                    return out[0] + out[1], None, None
+                return out[0], None, None
+            return out, None, None
+
+        def _mat_hc(layer_mod: nn.Module, h: torch.Tensor, bo, inj) -> torch.Tensor:
+            if bo is None:
+                return h
+            return layer_mod.mlp_hyper_connection.combine(h, bo, inj)
 
         def patched_trunk_forward(
-            input_ids: torch.Tensor,
+            input_ids: Optional[torch.Tensor],
             positions: torch.Tensor,
             intermediate_tensors=None,
             inputs_embeds: Optional[torch.Tensor] = None,
+            ple_input_ids: Optional[torch.Tensor] = None,
+            query_start_loc: Optional[torch.Tensor] = None,
+            ngram_context: Optional[torch.Tensor] = None,
             **kwargs,
         ):
-            if ctrl.rcfg.num_passes <= 1:
-                return orig_trunk_forward(
-                    input_ids=input_ids,
-                    positions=positions,
-                    intermediate_tensors=intermediate_tensors,
-                    inputs_embeds=inputs_embeds,
-                    **kwargs,
+            T = ctrl.rcfg.num_passes
+            if T <= 1:
+                sup_params = inspect.signature(orig_trunk_forward).parameters
+                fkw: Dict[str, Any] = {}
+                if ple_input_ids is not None and "ple_input_ids" in sup_params:
+                    fkw["ple_input_ids"] = ple_input_ids
+                if "query_start_loc" in sup_params:
+                    fkw["query_start_loc"] = query_start_loc
+                if "ngram_context" in sup_params:
+                    fkw["ngram_context"] = ngram_context
+                for k, v in kwargs.items():
+                    if k in sup_params:
+                        fkw[k] = v
+                return orig_trunk_forward(input_ids, positions, intermediate_tensors, inputs_embeds, **fkw)
+
+            ple_toks = ple_input_ids if ple_input_ids is not None else input_ids
+            if ple_toks is None and inputs_embeds is not None and hasattr(trunk, "reverse_embedding"):
+                ple_toks = trunk.reverse_embedding(inputs_embeds)
+
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            elif hasattr(trunk, "embed_input_ids"):
+                hidden_states = trunk.embed_input_ids(input_ids)
+            else:
+                hidden_states = trunk.embed_tokens(input_ids)
+
+            if hidden_states.shape[-1] == ctrl.rcfg.hidden_size:
+                hidden_states = hidden_states.repeat(*([1] * (hidden_states.ndim - 1)), ctrl.rcfg.hc_count)
+
+            cs, ce = ctrl.rcfg.core_start, ctrl.rcfg.core_end
+            mixer_set = set(ctrl.rcfg.mixer_layers)
+            is_core_exit = ctrl.rcfg.mixer_source == "core_exit"
+
+            # 1. Prelude (`0 .. core_start - 1`) with PLE prefetch & deferred HC
+            bo = None
+            inj = None
+            if has_ple_prefetch and cs > 0:
+                trunk._start_layer_ple_prefetch(ctrl.base_layers[0], ple_toks, query_start_loc, ngram_context)
+            for lid in range(cs):
+                if has_ple_prefetch and lid + 1 < cs:
+                    trunk._start_layer_ple_prefetch(ctrl.base_layers[lid + 1], ple_toks, query_start_loc, ngram_context)
+                hidden_states, bo, inj = _call_layer_deferred(
+                    ctrl.base_layers[lid], hidden_states, bo, inj, positions, ple_toks, query_start_loc, ngram_context
                 )
-            embeds = inputs_embeds if inputs_embeds is not None else trunk.embed_tokens(input_ids)
-            stream_h = embeds.repeat(*([1] * (embeds.ndim - 1)), ctrl.rcfg.hc_count)
+            if cs > 0:
+                hidden_states = _mat_hc(ctrl.base_layers[cs - 1], hidden_states, bo, inj)
+            anchor_h = hidden_states
 
-            def _run_vllm_layer(layer: nn.Module, h: torch.Tensor, _lid: int) -> torch.Tensor:
-                try:
-                    out = layer(positions=positions, hidden_states=h, ple_input_ids=input_ids, **kwargs)
-                except TypeError:
-                    out = layer(positions, h, **kwargs)
-                return out[0] if isinstance(out, tuple) else out
+            # 2. Core Pass 0 (`core_start .. core_end - 1`)
+            prev_taps: Dict[int, torch.Tensor] = {}
+            bo = None
+            inj = None
+            for lid in range(cs, ce):
+                if not is_core_exit and lid in mixer_set:
+                    hidden_states = _mat_hc(ctrl.base_layers[lid - 1], hidden_states, bo, inj) if bo is not None else hidden_states
+                    bo, inj = None, None
+                    prev_taps[lid] = hidden_states
+                hidden_states, bo, inj = _call_layer_deferred(
+                    ctrl.base_layers[lid], hidden_states, bo, inj, positions, None, None, None
+                )
+            if ce > cs:
+                hidden_states = _mat_hc(ctrl.base_layers[ce - 1], hidden_states, bo, inj)
 
-            return ctrl.run_recurrent_trunk(stream_h, _run_vllm_layer, apply_loop_cd=True)
+            s_0 = hidden_states
+            s_prev = s_0
+            s_penultimate = s_0
+
+            # 3. Extra Core Passes (`p = 1 .. T - 1`)
+            for p in range(1, T):
+                p_idx = p - 1
+                if p == T - 1:
+                    s_penultimate = s_prev
+                h_cur = ctrl.entries[p_idx](anchor_h, s_prev)
+                next_taps: Dict[int, torch.Tensor] = {}
+                pass_layers = ctrl.extra_pass_layers[p_idx]
+                for offset in range(ce - cs):
+                    lid = cs + offset
+                    if lid in mixer_set:
+                        m_in = s_prev if is_core_exit else prev_taps[lid]
+                        if not is_core_exit and p < T - 1:
+                            next_taps[lid] = h_cur
+                        h_cur = ctrl.mixers[p_idx][str(lid)](h_cur, m_in)
+                    h_cur, bo_p, inj_p = _call_layer_deferred(
+                        pass_layers[offset], h_cur, None, None, positions, None, None, None
+                    )
+                    h_cur = _mat_hc(pass_layers[offset], h_cur, bo_p, inj_p)
+                prev_taps = next_taps
+                s_prev = h_cur
+
+            # 4. Optional `LoopCD-Hidden`
+            coda_in = s_prev
+            omega = ctrl.rcfg.loop_cd_omega
+            if omega != 0.0 and T >= 2:
+                ref_s = s_0 if ctrl.rcfg.loop_cd_ref == "first" else s_penultimate
+                orig_dt = coda_in.dtype
+                if ctrl.rcfg.loop_cd_rms_mode == "global":
+                    mf_flat, rf_flat = coda_in.float(), ref_s.float()
+                    ext_flat = mf_flat + float(omega) * (mf_flat - rf_flat)
+                    if ctrl.rcfg.loop_cd_rms_match:
+                        ext_flat = rms_match_fp32(ext_flat, mf_flat)
+                    coda_in = ext_flat.to(orig_dt)
+                else:
+                    mf = coda_in.reshape(*coda_in.shape[:-1], ctrl.rcfg.hc_count, ctrl.rcfg.hidden_size).float()
+                    rf = ref_s.reshape(*ref_s.shape[:-1], ctrl.rcfg.hc_count, ctrl.rcfg.hidden_size).float()
+                    ext = mf + float(omega) * (mf - rf)
+                    if ctrl.rcfg.loop_cd_rms_match:
+                        ext = rms_match_fp32(ext, mf)
+                    coda_in = ext.flatten(-2).to(orig_dt)
+
+            # 5. Coda (`core_end .. n_layers - 1`) + final mixer
+            hidden_states = coda_in
+            bo = None
+            inj = None
+            for lid in range(ce, len(ctrl.base_layers)):
+                hidden_states, bo, inj = _call_layer_deferred(
+                    ctrl.base_layers[lid], hidden_states, bo, inj, positions, None, None, None
+                )
+            if uses_deferred_hc and hasattr(ctrl.final_mixer, "combine_and_mix"):
+                if bo is not None:
+                    _, sample_h, _ = ctrl.final_mixer.combine_and_mix(hidden_states, bo, inj)
+                else:
+                    _, sample_h, _ = ctrl.final_mixer.mix(hidden_states)
+                return sample_h
+            return ctrl.final_mixer(hidden_states)
 
         trunk.forward = patched_trunk_forward
 
     def _finalize_loop_weights(owner: nn.Module, loaded: set[str]) -> set[str]:
         ctrl: LoopedQwen4ExpController = owner.loop_controller
-        # Re-share frozen base layer submodules after load_weights in case vLLM replaced parameter refs
         for p_idx, pass_layers in enumerate(ctrl.extra_pass_layers):
             for offset, dst_layer in enumerate(pass_layers):
                 src_layer = ctrl.base_layers[ctrl.rcfg.core_start + offset]
@@ -822,9 +1063,13 @@ def _define_vllm_classes():
             )
             owner._loop_weights_bound = True
         for name, _ in owner.named_parameters():
-            if name not in loaded and ".base." in name:
-                orig_name = name.replace(".base.", ".")
-                if orig_name in loaded:
+            if name not in loaded:
+                cand = (
+                    name.replace(".base_router.", ".")
+                    .replace(".lora_linear.base.", ".")
+                    .replace(".base.", ".")
+                )
+                if cand in loaded or name.startswith("loop_controller.") or ".loop_controller." in name:
                     loaded.add(name)
         print(
             f"[vllm_looped_qwen4_exp: bound weights on tp_rank={ctrl.tp_rank}/{ctrl.tp_size} "
@@ -835,13 +1080,32 @@ def _define_vllm_classes():
         return loaded
 
     class LoopedQwen4ExpForCausalLM(BaseCausalLM):
+        hf_to_vllm_mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "model.language_model.": "model.",
+                "model.visual.": None,
+                "visual.": None,
+                "mtp.": None,
+            },
+        )
+
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
             trunk = self.model.language_model if hasattr(self.model, "language_model") else self.model
             _attach_controller_to_trunk(self, trunk, vllm_config, prefix or "model")
 
         def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-            loaded = set(super().load_weights(weights))
+            if hasattr(super(), "load_weights"):
+                try:
+                    loaded = set(super().load_weights(weights))
+                    return _finalize_loop_weights(self, loaded)
+                except Exception:
+                    pass
+            loader_kw: Dict[str, Any] = {}
+            if ignored_missing_suffixes is not None:
+                loader_kw["ignore_unexpected_suffixes"] = ignored_missing_suffixes.copy()
+            loader = AutoWeightsLoader(self, **loader_kw)
+            loaded = set(loader.load_weights(weights, mapper=self.hf_to_vllm_mapper))
             return _finalize_loop_weights(self, loaded)
 
         def reload_loop_adapter_inplace(self, ckpt_or_tensors, *, num_passes=None, cd_omega=None) -> int:

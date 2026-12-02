@@ -1392,5 +1392,222 @@ def test_alesha_v3_checkpoint_dual_format_bit_exact_parity(tmp_path: Path):
     assert sidecar["has_dflash_bridges"] is True
 
 
+def test_option2_frozen_scaffold_merge_and_alesha_v3_export_roundtrip(tmp_path: Path):
+    """Verify `freeze_recurrence_scaffold_`, 2-step continual merge (`Direct` CE + `<think>` `h_teacher_alesha` KL
+    with `grad_checkpoint=True`), and bit-exact `save_alesha_v3_checkpoint` round-trip!
+    """
+    import copy
+    import safetensors.torch as st_torch
+    from looped_qwen_next.infer_cache import forward_from_anchor_pipeline
+
+    torch.manual_seed(2026)
+    cfg, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=21)
+    cs, ce, coda_len = 2, 6, 2
+    hc, hd = cfg.hc_count, cfg.hidden_size
+    stream_dim = hc * hd
+
+    # Build a synthetic non-zero `alesha_v3` checkpoint with `dflash_bridges`
+    init_cfg = LoopNextConfig(
+        core_start=cs,
+        core_end=ce,
+        num_passes=3,
+        max_passes=4,
+        max_trained_passes=4,
+        hc_count=hc,
+        hidden_size=hd,
+        entry_rank=8,
+        mixer_rank=8,
+        mixer_layers=tuple(range(cs, ce)),
+        lora_rank=4,
+        lora_alpha=8.0,
+        coda_lora_rank=4,
+        coda_lora_layers=coda_len,
+        gate_lora_rank=4,
+        coda_gate_lora_rank=0,
+        s_hat_mode="mul_ref_rms",
+        mixer_source="core_exit",
+        loop_cd_rms_mode="global",
+        loop_cd_ref="prev",
+        grad_checkpoint=True,
+    )
+    seed_model = LoopedQwen4Exp(copy.deepcopy(base_lm), init_cfg)
+    with torch.no_grad():
+        for _, p in seed_model.all_loop_named_parameters():
+            p.normal_(0.0, 0.08)
+    seed_model.dflash_bridges = {"dflash_bridges.0.weight": torch.randn(hd, hd)}
+    src_v3 = seed_model.save_alesha_v3_checkpoint(tmp_path / "seed_v3.safetensors", step=1400)
+
+    # Verify loading `src_v3` matches `seed_model` bit-for-bit BEFORE merge
+    model = LoopedQwen4Exp.from_checkpoint(
+        copy.deepcopy(base_lm), src_v3, verify_sha256=True, grad_checkpoint=True
+    )
+    ids = torch.randint(3, cfg.vocab_size - 2, (1, 12), dtype=torch.long)
+    seed_model.eval()
+    model.eval()
+    with torch.no_grad():
+        ref_t2 = seed_model(ids, num_passes=2)
+        ref_t3_cd = seed_model(ids, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15, loop_cd_ref="prev")
+        got_t2 = model(ids, num_passes=2)
+        got_t3_cd = model(ids, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15, loop_cd_ref="prev")
+        anc = model.produce_boundary_anchor(ids)
+        ht_alesha, _ = forward_from_anchor_pipeline(model, anc, num_passes=3, return_teacher_coda=False)
+        ht_alesha = ht_alesha.detach().clone()
+    assert torch.allclose(ref_t2, got_t2, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(ref_t3_cd, got_t3_cd, atol=1e-6, rtol=1e-6)
+
+    # Freeze recurrence scaffold & run 2 continual-merge steps under `grad_checkpoint=True`!
+    scaf_before = {
+        n: p.detach().clone()
+        for n, p in model.all_loop_named_parameters()
+        if n.startswith(("workspace_entry.", "cross_pass_mixers.")) or n.endswith((".pass_delta", ".rem_delta"))
+    }
+    lora_before = {
+        n: p.detach().clone()
+        for n, p in model.all_loop_named_parameters()
+        if n.endswith((".lora_a", ".lora_b"))
+    }
+    model.freeze_recurrence_scaffold_(freeze_pass_deltas=True)
+    groups, gate_params, lora_params = model.parameter_groups(
+        base_lr=1e-3, lora_lr=1e-3, scale_lora_by_out_dim=True
+    )
+    assert len(gate_params) == 0 and len(lora_params) == len(lora_before)
+
+    opt = torch.optim.AdamW(groups, lr=1e-3)
+    model.train()
+    labels = torch.randint(0, cfg.vocab_size, (1, 12), dtype=torch.long)
+    labels[0, :3] = -100
+    think_mask = torch.ones((1, 12), dtype=torch.bool)
+
+    for step_i, T_s in enumerate((2, 3), start=1):
+        opt.zero_grad(set_to_none=True)
+        h_sup, t_stock = forward_from_anchor_pipeline(model, anc, num_passes=T_s, return_teacher_coda=True)
+        loss_sup = chunked_head_ce_kl_stop(
+            h_sup, model.lm_head.weight, labels, h_teacher=t_stock, lam_kl=0.15, stop_token_ids=(4, 5)
+        )["loss"]
+        h_ret, _ = forward_from_anchor_pipeline(model, anc, num_passes=T_s, return_teacher_coda=False)
+        loss_ret = chunked_head_ce_kl_stop(
+            h_ret,
+            model.lm_head.weight,
+            labels,
+            h_teacher=ht_alesha,
+            ce_mask=torch.zeros_like(labels, dtype=torch.float32),
+            lam_kl=1.0,
+            lam_stop=0.30,
+            stop_mask=think_mask,
+            stop_token_ids=(4, 5),
+        )["loss"]
+        (0.5 * loss_sup + 0.5 * loss_ret).backward()
+        assert any(p.grad is not None and p.grad.abs().max().item() > 0 for p in lora_params), f"Zero grad at step {step_i}"
+        opt.step()
+
+    # Verify frozen scaffold is 100% bit-identical while Core & Coda LoRAs updated!
+    all_after = dict(model.all_loop_named_parameters())
+    for k, p0 in scaf_before.items():
+        assert torch.equal(all_after[k], p0), f"Frozen parameter {k} mutated!"
+    assert any(not torch.equal(all_after[k], p0) for k, p0 in lora_before.items() if f"layers.{cs}." in k)
+    assert any(not torch.equal(all_after[k], p0) for k, p0 in lora_before.items() if f"layers.{ce}." in k)
+
+    # Verify BOTH `save_loop_checkpoint` (v1) and `save_alesha_v3_checkpoint` (v3) round-trip bit-identically!
+    model.eval()
+    out_v1 = model.save_loop_checkpoint(tmp_path / "merged_v1.safetensors", step=2)
+    out_v3 = model.save_alesha_v3_checkpoint(tmp_path / "merged_v3.safetensors", step=2)
+    assert "dflash_bridges.0.weight" in st_torch.load_file(str(out_v3))
+
+    m_from_v1 = LoopedQwen4Exp.from_checkpoint(copy.deepcopy(base_lm), out_v1).eval()
+    m_from_v3 = LoopedQwen4Exp.from_checkpoint(copy.deepcopy(base_lm), out_v3).eval()
+    with torch.no_grad():
+        target = model(ids, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15, loop_cd_ref="prev")
+        assert torch.allclose(
+            m_from_v1(ids, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15, loop_cd_ref="prev"),
+            target,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+        assert torch.allclose(
+            m_from_v3(ids, num_passes=3, apply_loop_cd=True, loop_cd_omega=0.15, loop_cd_ref="prev"),
+            target,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+
+def test_mlx_sidecar_helper_parity_and_vllm_zero_ckpt_guard(tmp_path: Path, monkeypatch):
+    """Verify `MlxLoopedQwen4Adapter` matches `LoopedQwen4Exp` on exported `v3` sidecar & `VLLM_LOOPED_CKPT=none` works offline."""
+    import subprocess
+    import sys
+    import numpy as np
+    from looped_qwen_next import LoopedQwen4Exp, LoopNextConfig, MlxLoopedQwen4Adapter
+    from vllm_looped_qwen4_exp.modeling_looped_qwen4_exp import resolve_vllm_loop_config
+
+    monkeypatch.setenv("VLLM_LOOPED_CKPT", "none")
+
+    class _DummyCfg:
+        hc_count = 4
+        hidden_size = 64
+
+    rcfg = resolve_vllm_loop_config(_DummyCfg())
+    assert rcfg.ckpt_path is None
+
+    _, base_lm = make_tiny_qwen4_exp(dtype=torch.float32, seed=77)
+    lcfg = LoopNextConfig(
+        core_start=4,
+        core_end=8,
+        num_passes=2,
+        max_passes=8,
+        max_trained_passes=9,
+        hc_count=4,
+        hidden_size=64,
+        entry_rank=16,
+        mixer_rank=16,
+        mixer_layers=(4, 5, 6, 7),
+        mixer_source="core_exit",
+        s_hat_mode="mul_ref_rms",
+        lora_rank=8,
+        lora_alpha=16.0,
+        coda_lora_rank=8,
+        coda_lora_layers=2,
+        gate_lora_rank=8,
+        coda_gate_lora_rank=8,
+        loop_cd_omega=0.15,
+        loop_cd_ref="prev",
+        loop_cd_rms_mode="global",
+    )
+    model = LoopedQwen4Exp(base_lm, lcfg)
+    with torch.no_grad():
+        for name, p in model.all_loop_named_parameters():
+            if "lora_b" in name or "g_state" in name or "g_mix" in name or "gamma" in name or "dkappa" in name:
+                p.normal_(0.0, 0.08)
+    model.eval()
+    ckpt_v3 = model.save_alesha_v3_checkpoint(tmp_path / "ckpt_final.safetensors", step=1)
+    sidecar_dir = tmp_path / "mlx_t2"
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[1] / "scripts" / "export_mlx_serve_loop.py"),
+            "--ckpt",
+            str(ckpt_v3),
+            "--out-dir",
+            str(sidecar_dir),
+        ],
+        check=True,
+    )
+    mlx_loop = MlxLoopedQwen4Adapter.from_pretrained(sidecar_dir, backend="numpy")
+    assert mlx_loop.num_passes == 2
+
+    anc = torch.randn(2, 5, 256, dtype=torch.float32)
+    s0 = torch.randn(2, 5, 256, dtype=torch.float32)
+    p_eff, r_eff = lcfg.pass_indices(1, 2)
+    with torch.no_grad():
+        ref_we = model.workspace_entry(anc, s0, p_eff, r_eff).numpy()
+        got_we = mlx_loop.apply_workspace_entry(1, anc.numpy(), s0.numpy())
+        assert np.max(np.abs(ref_we - got_we)) < 2e-2
+
+        ref_mx = model.cross_pass_mixers["5"](torch.from_numpy(got_we), s0, p_eff, r_eff).numpy()
+        got_mx = mlx_loop.apply_mixer(1, 5, got_we, s0.numpy())
+        assert np.max(np.abs(ref_mx - got_mx)) < 2e-2
+
+
+
+
 
 

@@ -1,0 +1,47 @@
+{
+  "aime_2025": {
+    "n": 30,
+    "stock_t1_passed": 19,
+    "stock_t1_acc": 0.6333,
+    "alesha_t2_passed": 24,
+    "alesha_t2_acc": 0.8,
+    "alesha_raw_t1_passed": 19,
+    "alesha_raw_t2_passed": 24
+  },
+  "gpqa_diamond_gate2_50": {
+    "n": 50,
+    "stock_t1_passed": 40,
+    "stock_t1_acc": 0.8,
+    "alesha_t2_passed": 45,
+    "alesha_t2_acc": 0.9,
+    "alesha_raw_t1_passed": 40,
+    "alesha_raw_t2_passed": 45
+  },
+  "humaneval_plus_direct": {
+    "n": 164,
+    "stock_t1_passed": 156,
+    "stock_t1_acc": 0.9512,
+    "alesha_t2_passed": 150,
+    "alesha_t2_acc": 0.9146,
+    "alesha_raw_t1_passed": 138,
+    "alesha_raw_t2_passed": 131
+  },
+  "lcb_v6_gate2_40": {
+    "n": 40,
+    "stock_t1_passed": 23,
+    "stock_t1_acc": 0.575,
+    "alesha_t2_passed": 33,
+    "alesha_t2_acc": 0.825,
+    "alesha_raw_t1_passed": 23,
+    "alesha_raw_t2_passed": 32
+  },
+  "lcb_v6_medium_direct52": {
+    "n": 52,
+    "stock_t1_passed": 29,
+    "stock_t1_acc": 0.5577,
+    "alesha_t2_passed": null,
+    "alesha_t2_acc": null,
+    "alesha_raw_t1_passed": null,
+    "alesha_raw_t2_passed": null
+  }
+}

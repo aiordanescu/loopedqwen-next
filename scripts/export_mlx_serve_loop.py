@@ -37,11 +37,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Pre-fold LoopedQwen4Exp checkpoint for mlx-serve qwen4_exp runtime")
     ap.add_argument(
         "--ckpt",
-        required=True,
-        help="Input ckpt_XXXX.safetensors or HF spec (e.g. alesha-pro/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors)",
+        default="sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors",
+        help="Input .safetensors path or HF spec (defaults to sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors)",
     )
     ap.add_argument("--out-dir", required=True, help="Output directory for mlx-serve sidecar bundle")
-    ap.add_argument("--num-passes", type=int, default=3)
+    ap.add_argument("--num-passes", type=int, default=None, help="Target pass count T (defaults to checkpoint num_passes)")
     ap.add_argument("--cd-omega", type=float, default=None, help="LoopCD omega override (defaults to checkpoint config)")
     ap.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     args = ap.parse_args()
@@ -65,7 +65,7 @@ def main() -> None:
     else:
         raw = raw_loaded
         bridges = {}
-    T = int(args.num_passes)
+    T = int(lcfg.num_passes if args.num_passes is None else args.num_passes)
     exported: Dict[str, torch.Tensor] = {}
 
     # 1. Pre-fold `FourStreamWorkspaceEntry` per extra pass `p = 1 .. T - 1`

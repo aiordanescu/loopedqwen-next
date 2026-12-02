@@ -1,0 +1,24 @@
+{
+  "pack_len": 8192,
+  "total_rows": 232,
+  "by_bucket": {
+    "val_direct": 16,
+    "val_think": 13,
+    "sup": 91,
+    "ret": 112
+  },
+  "tokens_by_bucket": {
+    "ret": 344679,
+    "sup": 105025,
+    "val_direct": 26488,
+    "val_think": 39848
+  },
+  "ret_by_effort_docs": {
+    "xhigh": 50,
+    "medium": 27,
+    "low": 35
+  },
+  "est_sup_bins_at_8192": 14.6,
+  "est_ret_bins_at_8192": 47.8,
+  "decontaminated_against_eval_items": 406
+}

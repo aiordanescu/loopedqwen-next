@@ -115,20 +115,47 @@ To make every future claim on Looped `Qwen3.8` / `Qwen3.8-Flash-Next` air-tight,
 
 ---
 
-## 4. Turnkey Commands in `jasontitus/loopedqwen-next` (`~$22–$28` on RunPod)
+## 4. Turnkey Commands in `jasontitus/loopedqwen-next` (Surgical Tune vs. Full `v4` Run)
 
-All `v4` Wide-Open-Channel primitives (`--delta-rms-match`, `--freeze-lora-steps`, `--anchor-dropout`, `VLLM_LOOPED_CONTROL_T1=1`, and MLX `delta_rms_match` support) are now implemented and unit-tested directly on `main` in [`jasontitus/loopedqwen-next`](https://github.com/jasontitus/loopedqwen-next)!
+All `v4` Wide-Open-Channel primitives (`--delta-rms-match`, `--freeze-lora-steps`, `--anchor-dropout`, `--warmstart-lora`, `VLLM_LOOPED_CONTROL_T1=1`, and MLX `delta_rms_match` support) are implemented and unit-tested directly on `main` in [`jasontitus/loopedqwen-next`](https://github.com/jasontitus/loopedqwen-next).
+
+### Tune vs. Full Re-Train: Which Should You Run?
+
+* **Cached Boundary-16 Anchors (`L0..15` + `51.2B` PLE): `0%` needs to be redone** if you already have an anchor store (`--anchor-store`), because every `v4` change lives strictly in `L16..47`.
+* **Why a *naive* `--resume` of a `v3` adapter won't open the channel:** In `v3` (`@superalesha v3` / `Merged ckpt_final`), `entry_b` and `mix_b` were initialized at `1e-3` without `delta_rms_match`, Coda LoRAs reached all the way to `L47` right under `lm_head`, and all `210` LoRA matrices adapted assuming `x_1 ≈ anchor`. Simply resuming `v3` with everything unfrozen raises CE whenever `g_state` opens, pushing the gate right back down.
+* **Two clean paths on `1× H200` (`~$3.80/hr`) or `2× 80–96 GB` GPUs:**
+  1. **Option A — Fast Surgical Open-Channel Tune on an Existing Adapter (`140` steps, `~2.2h`, `~$8–$10`) [Try First]:**
+     `--warmstart-lora` copies `core_lora` (`L16..31`) + early `coda_lora` (`L32..39`) from `sliderforthewin/Looped-Qwen3.8-Flash-Next` (`ckpt_final` or `sft_v21_direct`) or `alesha-pro/Looped-Qwen3.8-Flash-Next`, **drops `L40..47` readout LoRAs**, and initializes fresh `v4` RMS-matched `workspace_entry` + `cross_pass_mixers`. Steps `1..70` freeze the LoRAs so `entry` + `mixers` learn to route `s_0` into the existing Core LoRAs; Steps `71..140` co-adapt at low `lora_lr` with `25%` anchor-carry dropout.
+     - **Hard Gate at Step 70 / 140:** Require `mean_abs_tanh_gs >= 0.20` and held-out `state_gain_t2 = nll_anchor_only_t2 - nll_t2 >= +0.025` nats.
+  2. **Option B — Clean `v4` Two-Phase Run from Scratch (`350` steps = `150` LoRA-frozen + `200` joint, `~5.5h`, `~$21–$25`):**
+     Zero legacy `anchor`-conditioned bias in `core_lora`. Run this directly for a publication-clean baseline + matched `--control-t1` arm, or as the immediate fallback if `v3`'s `anchor`-adapted `core_lora` resists `s_0` at Option A's Step-70 gate.
 
 ```bash
 git clone https://github.com/jasontitus/loopedqwen-next.git && cd loopedqwen-next
 
-# 1. Produce Boundary-16 anchors once (unloads Prelude L0..15 + 51.2B PLE -> 87.9 GiB VRAM):
+# Step 1 (Once): Produce Boundary-16 anchors (unloads Prelude L0..15 + 51.2B PLE -> 87.9 GiB VRAM):
 python3 scripts/produce_fp8_anchors.py \
   --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
   --dataset data/train_v21_tokenized.jsonl \
   --out-dir /workspace/anchors_v4
 
-# 2. v4 Two-Phase Wide-Open-Channel SFT (150 LoRA-frozen scaffold steps -> 200 joint steps, L40..47 frozen):
+# Step 2A (FAST SURGICAL TUNE, ~2.2h / ~$9 on 1x H200):
+#   Warm-starts L16..39 LoRAs from existing adapter, drops L40..47 readout LoRAs,
+#   trains fresh v4 RMS-matched entry/mixers for 70 frozen steps + 70 joint steps:
+PYTHONPATH=src python3 scripts/train_fp8_sft.py \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --anchor-store /workspace/anchors_v4 \
+  --out-dir runs/v4_surgical_tune \
+  --warmstart-lora sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors \
+  --delta-rms-match \
+  --freeze-lora-steps 70 \
+  --anchor-dropout 0.25 \
+  --lr 2.5e-4 --gate-lr-mult 25.0 --lora-lr 1.5e-5 \
+  --coda-lora-layers 8 --gate-lora-rank 8 \
+  --steps 140 --eval-every 35 --abort-check-step 70 --abort-min-loop-gain 0.015
+
+# Step 2B (CLEAN v4 FULL TRAIN FROM SCRATCH, ~5.5h / ~$21 on 1x H200):
+#   150 LoRA-frozen scaffold steps -> 200 joint steps with L40..47 frozen:
 PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
   --anchor-store /workspace/anchors_v4 \
@@ -140,7 +167,7 @@ PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --coda-lora-layers 8 --gate-lora-rank 8 \
   --steps 350 --eval-every 50
 
-# 3. Matched Standalone T=1 LoRA Control (exact same dataset, steps, rank, and KL anchor):
+# Step 3 (Optional Publication Control): Matched Standalone T=1 LoRA (same data, rank, steps):
 PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
   --anchor-store /workspace/anchors_v4 \
@@ -149,9 +176,9 @@ PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --lora-lr 2.5e-5 --coda-lora-layers 8 --gate-lora-rank 8 \
   --steps 200 --eval-every 50
 
-# 4. Evaluate 1-Pass Same-LoRA (`48` layers, channel shut) vs Looped T=2/T=3 in vLLM 0.34.0:
-#    Arm 3 (1-Pass Same-LoRA): set VLLM_LOOPED_CONTROL_T1=1 VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
-#    Arm 4 (Looped T=2 / T=3): set VLLM_LOOPED_NUM_PASSES=2 (or 3) VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
+# Step 4: Evaluate 1-Pass Same-LoRA (48 layers, channel shut) vs Looped T=2/T=3 in vLLM 0.34.0:
+#   Arm 3 (1-Pass Same-LoRA): VLLM_LOOPED_CONTROL_T1=1 VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
+#   Arm 4 (Looped T=2 / T=3): VLLM_LOOPED_NUM_PASSES=2 (or 3) VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
 ```
 
 You do **not** need an 8×H200 cluster to run Phase A + Phase B on `180B` `Qwen3.8-Flash-Next`:

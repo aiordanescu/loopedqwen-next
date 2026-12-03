@@ -1150,7 +1150,14 @@ class LoopedQwen4Exp(nn.Module):
         ckpt_path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
         return ckpt_path
 
-    def load_loop_checkpoint(self, path: str | Path, *, verify_sha256: bool = True) -> dict:
+    def load_loop_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        verify_sha256: bool = True,
+        strict: bool = True,
+        lora_only: bool = False,
+    ) -> dict:
         ckpt_path, meta_path = resolve_checkpoint_spec(path)
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
         if verify_sha256 and "sha256" in meta:
@@ -1173,14 +1180,27 @@ class LoopedQwen4Exp(nn.Module):
             self._canonical_loop_key(name): param for name, param in self.all_loop_named_parameters()
         }
 
-        missing = set(param_map.keys()) - set(loaded.keys())
-        unexpected = set(loaded.keys()) - set(param_map.keys())
-        if missing or unexpected:
-            raise KeyError(f"Loop checkpoint key mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}")
-
-        with torch.no_grad():
-            for k, p in param_map.items():
-                p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
+        if lora_only:
+            lora_suffixes = (".lora_a", ".lora_b", ".pass_delta", ".rem_delta")
+            copied = 0
+            with torch.no_grad():
+                for k, p in param_map.items():
+                    if k.endswith(lora_suffixes) and k in loaded and tuple(loaded[k].shape) == tuple(p.shape):
+                        p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
+                        copied += 1
+            meta = dict(meta)
+            meta["warmstart_lora_copied_tensors"] = copied
+        else:
+            missing = set(param_map.keys()) - set(loaded.keys())
+            unexpected = set(loaded.keys()) - set(param_map.keys())
+            if strict and (missing or unexpected):
+                raise KeyError(
+                    f"Loop checkpoint key mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}"
+                )
+            with torch.no_grad():
+                for k, p in param_map.items():
+                    if k in loaded and tuple(loaded[k].shape) == tuple(p.shape):
+                        p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
         self.workspace_entry._eval_zero_cache.clear()
         for m in self.cross_pass_mixers.values():
             m._eval_zero_cache.clear()

@@ -126,6 +126,14 @@ See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/f
 
 ---
 
+## Training & Tuning `v4` Wide-Open-Channel Loop Adapters (`docs/OPEN_CHANNEL_V4_GUIDE.md`)
+
+Want to train a `v4` Wide-Open-Channel adapter on `Qwen3.8-Flash-Next` (`25%–60%` active state carry vs. `1%–2%` in `v3`) — **either as a fast `140`-step (`~2.2h` / `~$9`) surgical tune on an existing `v3` adapter (`--warmstart-lora`) or a clean `350`-step (`~5.5h` / `~$21`) two-phase run from scratch** — and benchmark it against `1-Pass Same-LoRA` (`VLLM_LOOPED_CONTROL_T1=1`)?
+
+👉 **Step-by-step instructions, commands, and 4-arm evaluation protocol:** [`docs/OPEN_CHANNEL_V4_GUIDE.md`](docs/OPEN_CHANNEL_V4_GUIDE.md)
+
+---
+
 ## Repository Layout & Tests
 
 ```bash

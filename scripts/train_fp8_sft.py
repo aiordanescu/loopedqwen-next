@@ -246,11 +246,16 @@ def run_h200_preflight_gate(
     with torch.no_grad():
         h1 = model.forward_from_anchor(ah, num_passes=1).last_hidden_state
         h2 = model.forward_from_anchor(ah, num_passes=2).last_hidden_state
+        h2_ao = model.forward_from_anchor(ah, num_passes=2, anchor_only=True).last_hidden_state
         h3 = model.forward_from_anchor(ah, num_passes=3).last_hidden_state
-        max_diff_12 = float((h1 - h2).abs().max().item())
-        max_diff_13 = float((h1 - h3).abs().max().item())
+        h3_ao = model.forward_from_anchor(ah, num_passes=3, anchor_only=True).last_hidden_state
+        lora_b_rms = float(model.gate_diagnostics().get("mean_lora_b_rms", 0.0))
+        ref2 = h2_ao if lora_b_rms > 0.0 else h1
+        ref3 = h3_ao if lora_b_rms > 0.0 else h1
+        max_diff_12 = float((ref2 - h2).abs().max().item())
+        max_diff_13 = float((ref3 - h3).abs().max().item())
         if max_diff_12 > 1e-4 or max_diff_13 > 1e-4:
-            raise AssertionError(f"Step-0 identity failed: diff12={max_diff_12}, diff13={max_diff_13}")
+            raise AssertionError(f"Step-0 gate identity failed: diff12={max_diff_12}, diff13={max_diff_13}")
 
     model.train()
     # One tiny S=256 warmup step so one-time Triton backward JIT compilation is excluded from `t0`!
@@ -343,7 +348,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--delta-rms-match", action="store_true", help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa)")
     ap.add_argument("--freeze-lora-steps", type=int, default=0, help="v4 Phase A scaffold-only warmup: keep Core/Coda LoRAs frozen for first N steps")
     ap.add_argument("--anchor-dropout", type=float, default=0.0, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry")
-    ap.add_argument("--resume", type=str, default="", help="Optional adapter safetensors checkpoint to warm-start from")
+    ap.add_argument("--resume", type=str, default="", help="Optional full adapter safetensors checkpoint to resume from")
+    ap.add_argument(
+        "--warmstart-lora",
+        type=str,
+        default="",
+        help="Surgical v4 tune: warm-start Core + L32..39 Coda LoRAs from an existing v1/v3 checkpoint while keeping fresh v4 RMS-matched entry/mixers and dropping L40..47 readout LoRAs",
+    )
     ap.add_argument("--core-start", type=int, default=16)
     ap.add_argument("--core-end", type=int, default=32)
     ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
@@ -405,7 +416,14 @@ def main() -> None:
         anchor_dropout=float(args.anchor_dropout),
     )
     model = LoopedQwen4Exp(base_lm, loop_cfg)
-    if args.resume:
+    if args.warmstart_lora:
+        wmeta = model.load_loop_checkpoint(args.warmstart_lora, strict=False, lora_only=True)
+        print(
+            f"[sft-init] Surgical v4 warm-start: copied {wmeta.get('warmstart_lora_copied_tensors', 0)} "
+            f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; L{args.core_end + args.coda_lora_layers}..47 frozen)",
+            flush=True,
+        )
+    elif args.resume:
         model.load_loop_checkpoint(args.resume, strict=False)
         print(f"[sft-init] Resumed adapter weights from {args.resume}", flush=True)
     model.unload_prelude_and_ple()
@@ -517,8 +535,9 @@ def main() -> None:
             tot_stop += float(res["stop"].item()) / args.grad_accum
             tot_valid += int(res["n_valid"].item())
 
+        active_lora_or_mixer = [p for p in lora_params if p.requires_grad and p.grad is not None]
         gnorm_gates = float(clip_grad_norm_(gate_params, 1.0).item())
-        gnorm_lora = 0.0 if lora_frozen else float(clip_grad_norm_(lora_params, 1.0).item())
+        gnorm_lora = float(clip_grad_norm_(active_lora_or_mixer, 1.0).item()) if active_lora_or_mixer else 0.0
         opt.step()
 
         dt = time.perf_counter() - t_step

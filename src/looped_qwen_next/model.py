@@ -981,14 +981,19 @@ class LoopedQwen4Exp(nn.Module):
         lora_all_params: List[nn.Parameter] = []
         lora_by_scale: Dict[float, List[nn.Parameter]] = {}
 
-        gate_suffixes = (
+        # Only primary cross-pass base gates (`g_state_base`, `g_mix_base`, `gamma`) get `gate_lr_mult`.
+        # Keeping `*_pass` / `*_rem` offsets and multiplicative `delta_kappa*` at `base_lr` avoids a 3x
+        # early Adam sign-step pile-up and prevents `(1 + tanh(dkappa))^L` residual-norm overshoot!
+        fast_gate_suffixes = (
             "g_state_base",
+            "g_mix_base",
+            "gamma",
+        )
+        slow_gate_suffixes = (
             "g_state_pass",
             "g_state_rem",
-            "g_mix_base",
             "g_mix_pass",
             "g_mix_rem",
-            "gamma",
             "gamma_pass",
             "gamma_rem",
             "delta_kappa",
@@ -1000,9 +1005,13 @@ class LoopedQwen4Exp(nn.Module):
         norm_suffixes = (".weight",)  # GroupedRMSNorm weights inside entry/mixers (wd=0, base_lr)
         mixer_suffixes = ("entry_a", "entry_b", "mix_a", "mix_b")
         norm_params: List[nn.Parameter] = []
+        slow_gate_params: List[nn.Parameter] = []
 
         for name, param in self.trainable_named_parameters():
-            if name.endswith(gate_suffixes):
+            if name.endswith(fast_gate_suffixes):
+                gate_params.append(param)
+            elif name.endswith(slow_gate_suffixes):
+                slow_gate_params.append(param)
                 gate_params.append(param)
             elif name.endswith(norm_suffixes):
                 norm_params.append(param)
@@ -1019,7 +1028,8 @@ class LoopedQwen4Exp(nn.Module):
                         mult = round(math.sqrt(h_ref / out_dim), 4)
                 lora_by_scale.setdefault(mult, []).append(param)
 
-        pure_gate_params = [p for p in gate_params if all(p is not np for np in norm_params)]
+        excluded = set(id(p) for p in norm_params) | set(id(p) for p in slow_gate_params)
+        pure_gate_params = [p for p in gate_params if id(p) not in excluded]
         groups: List[dict] = []
         if pure_gate_params:
             groups.append(
@@ -1031,10 +1041,10 @@ class LoopedQwen4Exp(nn.Module):
                     "group_name": "gates",
                 }
             )
-        if norm_params:
+        if slow_gate_params or norm_params:
             groups.append(
                 {
-                    "params": norm_params,
+                    "params": slow_gate_params + norm_params,
                     "lr": float(base_lr),
                     "base_lr": float(base_lr),
                     "weight_decay": 0.0,

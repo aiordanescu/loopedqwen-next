@@ -81,6 +81,7 @@ class PreFoldedFourStreamEntry(nn.Module):
         self.register_buffer("entry_b_t", torch.zeros(eff_rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("gs_tanh", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("gm_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -91,6 +92,7 @@ class PreFoldedFourStreamEntry(nn.Module):
         rem_idx: int,
         per_pass: bool = True,
         max_trained_slot: Optional[int] = None,
+        delta_rms_match: bool = False,
     ) -> None:
         self.norm_s.load_weight_(tensors["workspace_entry.norm_s.weight"])
         self.norm_a.load_weight_(tensors["workspace_entry.norm_a.weight"])
@@ -106,7 +108,8 @@ class PreFoldedFourStreamEntry(nn.Module):
             gs = gs + tensors["workspace_entry.g_state_pass"][pi].float() + tensors["workspace_entry.g_state_rem"][ri].float()
             gm = gm + tensors["workspace_entry.g_mix_pass"][pi].float() + tensors["workspace_entry.g_mix_rem"][ri].float()
         self.gs_tanh.copy_(torch.tanh(gs))
-        self.gm_eff.copy_(gm)
+        self.gm_eff.copy_(torch.tanh(gm) if delta_rms_match else gm)
+        self.rms_flag.fill_(1.0 if delta_rms_match else 0.0)
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = anchor.dtype
@@ -121,7 +124,9 @@ class PreFoldedFourStreamEntry(nn.Module):
             s_hat = rms_match_fp32(ns, af, eps=self.norm_s.eps)
         cat_flat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1)
         delta4 = ((cat_flat @ self.entry_a_t) @ self.entry_b_t).reshape_as(af)
-        out4 = af + self.gs_tanh * (s_hat - af) + self.gm_eff * delta4
+        delta_matched = rms_match_fp32(delta4, af, eps=self.norm_s.eps)
+        delta_eff = delta4 + self.rms_flag * (delta_matched - delta4)
+        out4 = af + self.gs_tanh * (s_hat - af) + self.gm_eff * delta_eff
         return out4.flatten(-2).to(orig_dtype)
 
 
@@ -139,6 +144,7 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
         self.register_buffer("mix_b_t", torch.zeros(eff_rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("g_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("dk_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -150,6 +156,7 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
         rem_idx: int,
         per_pass: bool = True,
         max_trained_slot: Optional[int] = None,
+        delta_rms_match: bool = False,
     ) -> None:
         pfx = f"cross_pass_mixers.{layer_idx}."
         self.norm.load_weight_(tensors[f"{pfx}norm.weight"])
@@ -164,8 +171,9 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
             ri = clamp_slot(rem_idx, ns, max_trained_slot)
             g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
             dk = dk + tensors[f"{pfx}dkappa_pass"][pi].float() + tensors[f"{pfx}dkappa_rem"][ri].float()
-        self.g_eff.copy_(g)
-        self.dk_eff.copy_(dk)
+        self.g_eff.copy_(torch.tanh(g) if delta_rms_match else g)
+        self.dk_eff.copy_(torch.tanh(dk) if delta_rms_match else dk)
+        self.rms_flag.fill_(1.0 if delta_rms_match else 0.0)
 
     def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
@@ -174,7 +182,9 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
         u_flat = self.norm(m4).flatten(-2)
         delta4 = ((u_flat @ self.mix_a_t) @ self.mix_b_t).reshape_as(m4)
         x4 = x.reshape(*prefix, self.hc_count, self.hidden_size).float()
-        out4 = x4 + self.dk_eff * x4 + self.g_eff * delta4
+        delta_matched = rms_match_fp32(delta4, x4, eps=self.norm.eps)
+        delta_eff = delta4 + self.rms_flag * (delta_matched - delta4)
+        out4 = x4 + self.dk_eff * x4 + self.g_eff * delta_eff
         return out4.flatten(-2).to(orig_dtype)
 
 

@@ -67,6 +67,8 @@ class LoopNextConfig:
     loop_cd_ref: str = "first"  # "first" (s_0) | "prev" (s_{T-2})
     loop_cd_rms_match: bool = True
     loop_cd_rms_mode: str = "per_stream"  # "per_stream" ([..., 4, D]) | "global" ([..., 4*D], alesha-pro v3)
+    delta_rms_match: bool = False
+    anchor_dropout: float = 0.0
 
     def __post_init__(self) -> None:
         self.mixer_layers = tuple(int(x) for x in self.mixer_layers)
@@ -188,6 +190,7 @@ class FourStreamWorkspaceEntry(nn.Module):
         max_extra_passes: int = 7,
         per_pass_conditioning: bool = True,
         s_hat_mode: str = "rms_match",
+        delta_rms_match: bool = False,
     ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
@@ -200,13 +203,15 @@ class FourStreamWorkspaceEntry(nn.Module):
         if s_hat_mode not in ("rms_match", "mul_ref_rms"):
             raise ValueError(f"Unsupported s_hat_mode={s_hat_mode!r}")
         self.s_hat_mode = str(s_hat_mode)
+        self.delta_rms_match = bool(delta_rms_match)
 
         self.norm_s = GroupedRMSNorm(self.hc_count, self.hidden_size)
         self.norm_a = GroupedRMSNorm(self.hc_count, self.hidden_size)
 
         in_cat = 2 * self.stream_dim
+        b_scale = (1.0 / math.sqrt(eff_rank)) if self.delta_rms_match else 1e-3
         self.entry_a = nn.Parameter(torch.randn(eff_rank, in_cat, dtype=torch.float32) / math.sqrt(in_cat))
-        self.entry_b = nn.Parameter(torch.randn(self.stream_dim, eff_rank, dtype=torch.float32) * 1e-3)
+        self.entry_b = nn.Parameter(torch.randn(self.stream_dim, eff_rank, dtype=torch.float32) * b_scale)
 
         self.g_state_base = nn.Parameter(torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.g_mix_base = nn.Parameter(torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
@@ -261,13 +266,17 @@ class FourStreamWorkspaceEntry(nn.Module):
         *,
         zero_gates: bool = False,
         anchor_only: bool = False,
+        force_carry: bool = False,
     ) -> torch.Tensor:
-        if zero_gates or (not self.training and not anchor_only and self.is_exact_zero(p_eff, r_eff)):
+        if zero_gates or (
+            not self.training and not anchor_only and not force_carry and self.is_exact_zero(p_eff, r_eff)
+        ):
             return anchor
 
         orig_dtype = anchor.dtype
         prefix_shape = anchor.shape[:-1]
         af = anchor.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()
+        ref_af = af.detach() if self.delta_rms_match else af
         na = self.norm_a(af)
 
         gs, gm = self.effective_gates(p_eff, r_eff)
@@ -276,18 +285,26 @@ class FourStreamWorkspaceEntry(nn.Module):
             zeros_ns = torch.zeros_like(na)
             cat_flat = torch.cat([zeros_ns.flatten(-2), na.flatten(-2)], dim=-1)
             delta = F.linear(F.linear(cat_flat, self.entry_a), self.entry_b).reshape_as(af)
-            out = af + gm * delta
+            if self.delta_rms_match:
+                out = af + torch.tanh(gm) * rms_match(delta, ref_af, eps=self.norm_s.eps)
+            else:
+                out = af + gm * delta
             return out.flatten(-2).to(orig_dtype)
 
         sf = s_prev.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()
         ns = self.norm_s(sf)
         if self.s_hat_mode == "mul_ref_rms":
-            s_hat = ns * torch.sqrt(torch.mean(af * af, dim=-1, keepdim=True) + self.norm_s.eps)
+            s_hat = ns * torch.sqrt(torch.mean(ref_af * ref_af, dim=-1, keepdim=True) + self.norm_s.eps)
         else:
-            s_hat = rms_match(ns, af, eps=self.norm_s.eps)
+            s_hat = rms_match(ns, ref_af, eps=self.norm_s.eps)
         cat_flat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1)
         delta = F.linear(F.linear(cat_flat, self.entry_a), self.entry_b).reshape_as(af)
-        out = af + torch.tanh(gs) * (s_hat - af) + gm * delta
+        gs_eff = torch.ones_like(gs) if force_carry else torch.tanh(gs)
+        if self.delta_rms_match:
+            delta_scaled = rms_match(delta, ref_af, eps=self.norm_s.eps)
+            out = af + gs_eff * (s_hat - af) + torch.tanh(gm) * delta_scaled
+        else:
+            out = af + gs_eff * (s_hat - af) + gm * delta
         return out.flatten(-2).to(orig_dtype)
 
 
@@ -301,6 +318,7 @@ class GroupedCrossPassMixer(nn.Module):
         rank: int = 128,
         max_extra_passes: int = 7,
         per_pass_conditioning: bool = True,
+        delta_rms_match: bool = False,
     ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
@@ -310,12 +328,14 @@ class GroupedCrossPassMixer(nn.Module):
         self.rank = eff_rank
         self.max_extra_passes = int(max_extra_passes)
         self.per_pass = bool(per_pass_conditioning and self.max_extra_passes > 0)
+        self.delta_rms_match = bool(delta_rms_match)
 
         self.norm = GroupedRMSNorm(self.hc_count, self.hidden_size)
+        b_scale = (1.0 / math.sqrt(eff_rank)) if self.delta_rms_match else 1e-3
         self.mix_a = nn.Parameter(
             torch.randn(eff_rank, self.stream_dim, dtype=torch.float32) / math.sqrt(self.stream_dim)
         )
-        self.mix_b = nn.Parameter(torch.randn(self.stream_dim, eff_rank, dtype=torch.float32) * 1e-3)
+        self.mix_b = nn.Parameter(torch.randn(self.stream_dim, eff_rank, dtype=torch.float32) * b_scale)
 
         self.gamma = nn.Parameter(torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.delta_kappa = nn.Parameter(torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
@@ -380,7 +400,11 @@ class GroupedCrossPassMixer(nn.Module):
         delta4 = F.linear(F.linear(u_flat, self.mix_a), self.mix_b).reshape_as(m4)
         x4 = x.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()
         g, dk = self.effective_gates(p_eff, r_eff)
-        out4 = x4 + dk * x4 + g * delta4
+        if self.delta_rms_match:
+            delta_scaled = rms_match(delta4, x4.detach(), eps=self.norm.eps)
+            out4 = x4 + torch.tanh(dk) * x4 + torch.tanh(g) * delta_scaled
+        else:
+            out4 = x4 + dk * x4 + g * delta4
         return out4.flatten(-2).to(orig_dtype)
 
 

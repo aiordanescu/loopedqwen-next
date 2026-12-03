@@ -62,6 +62,8 @@ class VllmLoopNextRuntimeConfig:
     loop_cd_ref: str = "first"
     loop_cd_rms_match: bool = True
     loop_cd_rms_mode: str = "per_stream"  # "per_stream" | "global"
+    delta_rms_match: bool = False
+    control_t1: bool = False
 
     @property
     def max_trained_slot(self) -> int:
@@ -238,8 +240,20 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
 
     lc.update({k: v for k, v in raw.items() if k != "ckpt_path"})
 
+    env_ctrl = os.environ.get("VLLM_LOOPED_CONTROL_T1", "").strip()
+    control_t1 = (
+        (env_ctrl.lower() in ("1", "true", "yes", "on"))
+        if env_ctrl
+        else bool(raw.get("control_t1", lc.get("control_t1", False)))
+    )
+    env_drms = os.environ.get("VLLM_LOOPED_DELTA_RMS_MATCH", "").strip()
+    delta_rms_match = (
+        (env_drms.lower() not in ("0", "false", "no", "off"))
+        if env_drms
+        else bool(raw.get("delta_rms_match", lc.get("delta_rms_match", False)))
+    )
     env_t = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
-    num_passes = int(env_t) if env_t else int(raw.get("num_passes", lc.get("num_passes", 3)))
+    num_passes = 1 if control_t1 else (int(env_t) if env_t else int(raw.get("num_passes", lc.get("num_passes", 3))))
 
     env_omega = os.environ.get("VLLM_LOOPED_CD_OMEGA", "").strip()
     if env_omega:
@@ -279,6 +293,8 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         loop_cd_ref=cd_ref,
         loop_cd_rms_match=bool(lc.get("loop_cd_rms_match", True)),
         loop_cd_rms_mode=str(lc.get("loop_cd_rms_mode", "per_stream")),
+        delta_rms_match=delta_rms_match,
+        control_t1=control_t1,
     )
 
 
@@ -608,51 +624,77 @@ class LoopedQwen4ExpController(nn.Module):
             self.rcfg.loop_cd_omega = float(cd_omega)
 
         if isinstance(ckpt_or_tensors, (str, Path)):
-            resolved_p, _ = resolve_vllm_ckpt_spec(str(ckpt_or_tensors))
+            resolved_p, meta_p = resolve_vllm_ckpt_spec(str(ckpt_or_tensors))
+            if meta_p and meta_p.is_file():
+                meta_d = json.loads(meta_p.read_text(encoding="utf-8"))
+                lc_d = meta_d.get("loop_config", meta_d)
+                env_drms = os.environ.get("VLLM_LOOPED_DELTA_RMS_MATCH", "").strip()
+                if not env_drms:
+                    self.rcfg.delta_rms_match = bool(lc_d.get("delta_rms_match", False))
             raw_tensors = st_torch.load_file(str(resolved_p or ckpt_or_tensors), device="cpu")
         else:
             raw_tensors = ckpt_or_tensors
         tensors = _normalize_vllm_ckpt_tensors(raw_tensors, self.rcfg)
-        T = self.rcfg.num_passes
+        T = 1 if self.rcfg.control_t1 else self.rcfg.num_passes
         total_attached = 0
 
-        for p in range(1, min(T, len(self.extra_pass_layers) + 1)):
-            p_idx = p - 1
-            rem_idx = T - 1 - p
-            self.entries[p_idx].load_from_ckpt(
-                tensors,
-                p_idx=p_idx,
-                rem_idx=rem_idx,
-                per_pass=self.rcfg.per_pass_conditioning,
-                max_trained_slot=self.rcfg.max_trained_slot,
-            )
-            for lid in self.rcfg.mixer_layers:
-                self.mixers[p_idx][str(lid)].load_from_ckpt(
-                    tensors,
-                    layer_idx=lid,
-                    p_idx=p_idx,
-                    rem_idx=rem_idx,
-                    per_pass=self.rcfg.per_pass_conditioning,
-                    max_trained_slot=self.rcfg.max_trained_slot,
-                )
-            for offset, layer in enumerate(self.extra_pass_layers[p_idx]):
-                lid = self.rcfg.core_start + offset
+        if self.rcfg.control_t1:
+            # Single-pass LoRA control (48 layers total): attach Core LoRAs (p_idx=0, rem_idx=0)
+            # directly onto base_layers[core_start..core_end-1] with zero inter-pass state mixing!
+            for lid in range(self.rcfg.core_start, self.rcfg.core_end):
                 total_attached += attach_or_update_qwen4_layer_loras(
-                    layer,
+                    self.base_layers[lid],
                     tensors,
                     layer_idx=lid,
                     rcfg=self.rcfg,
-                    p_idx=p_idx,
-                    rem_idx=rem_idx,
+                    p_idx=0,
+                    rem_idx=0,
                     tp_rank=self.tp_rank,
                     tp_size=self.tp_size,
                     dtype=self.dtype,
                     device=self.device,
                     text_cfg=self.text_cfg,
                 )
+        else:
+            for p in range(1, min(T, len(self.extra_pass_layers) + 1)):
+                p_idx = p - 1
+                rem_idx = T - 1 - p
+                self.entries[p_idx].load_from_ckpt(
+                    tensors,
+                    p_idx=p_idx,
+                    rem_idx=rem_idx,
+                    per_pass=self.rcfg.per_pass_conditioning,
+                    max_trained_slot=self.rcfg.max_trained_slot,
+                    delta_rms_match=self.rcfg.delta_rms_match,
+                )
+                for lid in self.rcfg.mixer_layers:
+                    self.mixers[p_idx][str(lid)].load_from_ckpt(
+                        tensors,
+                        layer_idx=lid,
+                        p_idx=p_idx,
+                        rem_idx=rem_idx,
+                        per_pass=self.rcfg.per_pass_conditioning,
+                        max_trained_slot=self.rcfg.max_trained_slot,
+                        delta_rms_match=self.rcfg.delta_rms_match,
+                    )
+                for offset, layer in enumerate(self.extra_pass_layers[p_idx]):
+                    lid = self.rcfg.core_start + offset
+                    total_attached += attach_or_update_qwen4_layer_loras(
+                        layer,
+                        tensors,
+                        layer_idx=lid,
+                        rcfg=self.rcfg,
+                        p_idx=p_idx,
+                        rem_idx=rem_idx,
+                        tp_rank=self.tp_rank,
+                        tp_size=self.tp_size,
+                        dtype=self.dtype,
+                        device=self.device,
+                        text_cfg=self.text_cfg,
+                    )
 
         coda_end = min(len(self.base_layers), self.rcfg.core_end + self.rcfg.coda_lora_layers)
-        if T > 1 and (self.rcfg.coda_lora_rank > 0 or self.rcfg.coda_gate_lora_rank > 0):
+        if (T > 1 or self.rcfg.control_t1) and (self.rcfg.coda_lora_rank > 0 or self.rcfg.coda_gate_lora_rank > 0):
             for lid in range(self.rcfg.core_end, coda_end):
                 total_attached += attach_or_update_qwen4_layer_loras(
                     self.base_layers[lid],

@@ -274,6 +274,7 @@ class LoopedQwen4Exp(nn.Module):
             max_extra_passes=loop_cfg.max_extra_passes,
             per_pass_conditioning=loop_cfg.per_pass_conditioning,
             s_hat_mode=loop_cfg.s_hat_mode,
+            delta_rms_match=loop_cfg.delta_rms_match,
         ).to(dev)
 
         self.cross_pass_mixers = nn.ModuleDict(
@@ -284,6 +285,7 @@ class LoopedQwen4Exp(nn.Module):
                     rank=loop_cfg.mixer_rank,
                     max_extra_passes=loop_cfg.max_extra_passes,
                     per_pass_conditioning=loop_cfg.per_pass_conditioning,
+                    delta_rms_match=loop_cfg.delta_rms_match,
                 ).to(dev)
                 for lid in loop_cfg.mixer_layers
             }
@@ -573,6 +575,7 @@ class LoopedQwen4Exp(nn.Module):
         conv_mask: Optional[torch.Tensor] = None,
         zero_gates: bool = False,
         anchor_only: bool = False,
+        force_carry: bool = False,
         control_t1: bool = False,
         return_teacher_coda: bool = False,
         return_pre_mixer: bool = False,
@@ -710,6 +713,7 @@ class LoopedQwen4Exp(nn.Module):
                         _re,
                         zero_gates=zero_gates,
                         anchor_only=anchor_only,
+                        force_carry=force_carry,
                     ),
                     anc_det,
                     s_prev,
@@ -723,6 +727,7 @@ class LoopedQwen4Exp(nn.Module):
                     r_eff,
                     zero_gates=zero_gates,
                     anchor_only=anchor_only,
+                    force_carry=force_carry,
                 )
 
             next_mixer_taps: Dict[int, torch.Tensor] = {}
@@ -843,6 +848,7 @@ class LoopedQwen4Exp(nn.Module):
         num_passes: Optional[int] = None,
         zero_gates: bool = False,
         anchor_only: bool = False,
+        force_carry: bool = False,
         control_t1: bool = False,
         return_logits: bool = True,
         apply_loop_cd: bool = False,
@@ -907,6 +913,37 @@ class LoopedQwen4Exp(nn.Module):
     def trainable_named_parameters(self) -> List[Tuple[str, nn.Parameter]]:
         return [(n, p) for n, p in self.all_loop_named_parameters() if p.requires_grad]
 
+    def set_lora_trainable_(self, trainable: bool = True) -> None:
+        """Freeze or unfreeze all Core + Coda LoRA weights (for v4 Phase A scaffold-only warmup)."""
+        flag = bool(trainable)
+        for mod in self._core_loras + self._coda_loras:
+            mod.lora_a.requires_grad_(flag)
+            mod.lora_b.requires_grad_(flag)
+            if mod.has_pass_gates:
+                mod.pass_delta.requires_grad_(flag)
+                mod.rem_delta.requires_grad_(flag)
+
+    def gate_diagnostics(self) -> Dict[str, float]:
+        """Return live inter-pass gate openness (`|tanh(g_state)|`, `|gamma|`) and LoRA RMS."""
+        with torch.no_grad():
+            gs, gm = self.workspace_entry.effective_gates(0, 0)
+            tgs = torch.tanh(gs).abs()
+            tgm = torch.tanh(gm).abs() if self.loop_cfg.delta_rms_match else gm.abs()
+            gammas = []
+            for m in self.cross_pass_mixers.values():
+                g, _ = m.effective_gates(0, 0)
+                gammas.append((torch.tanh(g).abs() if self.loop_cfg.delta_rms_match else g.abs()).mean())
+            g_mean = float((sum(gammas) / len(gammas)).item()) if gammas else 0.0
+            lbs = [mod.lora_b.float().pow(2).mean().sqrt() for mod in (self._core_loras + self._coda_loras)]
+            lb_rms = float((sum(lbs) / len(lbs)).item()) if lbs else 0.0
+            return {
+                "mean_abs_tanh_gs": round(float(tgs.mean().item()), 5),
+                "max_abs_tanh_gs": round(float(tgs.max().item()), 5),
+                "mean_abs_gm": round(float(tgm.mean().item()), 5),
+                "mean_abs_gamma": round(g_mean, 5),
+                "mean_lora_b_rms": round(lb_rms, 6),
+            }
+
     def freeze_recurrence_scaffold_(self, *, freeze_pass_deltas: bool = True) -> None:
         """Freeze `workspace_entry` + all `cross_pass_mixers` (and optionally per-pass `pass_delta`/`rem_delta`)
         while keeping Core + Coda `(lora_a, lora_b)` trainable for continual adapter merging.
@@ -959,12 +996,16 @@ class LoopedQwen4Exp(nn.Module):
             "dkappa_rem",
             "pass_delta",
             "rem_delta",
-            ".weight",  # GroupedRMSNorm weights inside entry/mixers
         )
+        norm_suffixes = (".weight",)  # GroupedRMSNorm weights inside entry/mixers (wd=0, base_lr)
         mixer_suffixes = ("entry_a", "entry_b", "mix_a", "mix_b")
+        norm_params: List[nn.Parameter] = []
 
         for name, param in self.trainable_named_parameters():
             if name.endswith(gate_suffixes):
+                gate_params.append(param)
+            elif name.endswith(norm_suffixes):
+                norm_params.append(param)
                 gate_params.append(param)
             elif name.endswith(mixer_suffixes):
                 mixer_params.append(param)
@@ -978,15 +1019,26 @@ class LoopedQwen4Exp(nn.Module):
                         mult = round(math.sqrt(h_ref / out_dim), 4)
                 lora_by_scale.setdefault(mult, []).append(param)
 
+        pure_gate_params = [p for p in gate_params if all(p is not np for np in norm_params)]
         groups: List[dict] = []
-        if gate_params:
+        if pure_gate_params:
             groups.append(
                 {
-                    "params": gate_params,
+                    "params": pure_gate_params,
                     "lr": float(base_lr) * float(gate_lr_mult),
                     "base_lr": float(base_lr) * float(gate_lr_mult),
                     "weight_decay": 0.0,
                     "group_name": "gates",
+                }
+            )
+        if norm_params:
+            groups.append(
+                {
+                    "params": norm_params,
+                    "lr": float(base_lr),
+                    "base_lr": float(base_lr),
+                    "weight_decay": 0.0,
+                    "group_name": "entry_norms",
                 }
             )
         if mixer_params:
@@ -1067,6 +1119,7 @@ class LoopedQwen4Exp(nn.Module):
                 "router_lora_rank": int(lcfg.gate_lora_rank),
                 "coda_router_lora_rank": int(lcfg.coda_gate_lora_rank),
                 "per_pass_conditioning": bool(lcfg.per_pass_conditioning),
+                "delta_rms_match": bool(lcfg.delta_rms_match),
                 "loop_cd_omega": float(lcfg.loop_cd_omega),
                 "loop_cd_ref": str(lcfg.loop_cd_ref),
             },

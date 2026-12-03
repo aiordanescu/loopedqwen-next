@@ -340,6 +340,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
     ap.add_argument("--train-passes", type=str, default="2,3", help="Pass depths sampled during SFT")
     ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
+    ap.add_argument("--delta-rms-match", action="store_true", help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa)")
+    ap.add_argument("--freeze-lora-steps", type=int, default=0, help="v4 Phase A scaffold-only warmup: keep Core/Coda LoRAs frozen for first N steps")
+    ap.add_argument("--anchor-dropout", type=float, default=0.0, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry")
+    ap.add_argument("--resume", type=str, default="", help="Optional adapter safetensors checkpoint to warm-start from")
     ap.add_argument("--core-start", type=int, default=16)
     ap.add_argument("--core-end", type=int, default=32)
     ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
@@ -397,8 +401,13 @@ def main() -> None:
         coda_lora_layers=args.coda_lora_layers,
         gate_lora_rank=args.gate_lora_rank,
         loop_cd_ref="first",
+        delta_rms_match=bool(args.delta_rms_match),
+        anchor_dropout=float(args.anchor_dropout),
     )
     model = LoopedQwen4Exp(base_lm, loop_cfg)
+    if args.resume:
+        model.load_loop_checkpoint(args.resume, strict=False)
+        print(f"[sft-init] Resumed adapter weights from {args.resume}", flush=True)
     model.unload_prelude_and_ple()
 
     if args.run_h200_gate:
@@ -435,9 +444,25 @@ def main() -> None:
 
     for step in range(1, args.steps + 1):
         t_step = time.perf_counter()
+        lora_frozen = bool(args.freeze_lora_steps > 0 and step <= args.freeze_lora_steps and not args.control_t1)
+        model.set_lora_trainable_(not lora_frozen)
         lr_mult = cosine_lr_mult(step - 1, args.steps, args.warmup_steps)
+        lora_mult = (
+            0.0
+            if lora_frozen
+            else (
+                cosine_lr_mult(
+                    step - 1 - args.freeze_lora_steps,
+                    max(1, args.steps - args.freeze_lora_steps),
+                    min(args.warmup_steps, max(1, (args.steps - args.freeze_lora_steps) // 6)),
+                )
+                if args.freeze_lora_steps > 0
+                else lr_mult
+            )
+        )
         for pg in opt.param_groups:
-            pg["lr"] = pg["base_lr"] * lr_mult
+            is_lora_pg = str(pg.get("group_name", "")).startswith("lora_")
+            pg["lr"] = pg["base_lr"] * (lora_mult if is_lora_pg else lr_mult)
 
         opt.zero_grad(set_to_none=True)
         tot_loss = tot_ce = tot_kl = tot_stop = 0.0
@@ -450,12 +475,20 @@ def main() -> None:
                 store, docs, args.pack_len, loop_cfg.stream_dim, device, per_doc_ce=args.per_doc_ce
             )
             track_j = step % 25 == 0
+            force_carry_mb = bool(
+                (not lora_frozen)
+                and (not args.control_t1)
+                and bucket_kind != "ret"
+                and args.anchor_dropout > 0.0
+                and rng.random() < args.anchor_dropout
+            )
             out = model.forward_from_anchor(
                 batch["anchor_h"],
                 position_ids=batch["position_ids"],
                 num_passes=chosen_T,
                 doc_ids=batch["doc_ids"],
                 cu_seqlens=batch["cu_seqlens"],
+                force_carry=force_carry_mb,
                 control_t1=args.control_t1,
                 return_teacher_coda=(args.lam_kl > 0.0 or args.lam_stop > 0.0),
                 track_expert_jaccard=track_j,
@@ -485,13 +518,15 @@ def main() -> None:
             tot_valid += int(res["n_valid"].item())
 
         gnorm_gates = float(clip_grad_norm_(gate_params, 1.0).item())
-        gnorm_lora = float(clip_grad_norm_(lora_params, 1.0).item())
+        gnorm_lora = 0.0 if lora_frozen else float(clip_grad_norm_(lora_params, 1.0).item())
         opt.step()
 
         dt = time.perf_counter() - t_step
+        gdiag = model.gate_diagnostics() if (step % 10 == 0 or step == 1 or step == args.steps) else {}
         row_log = {
             "step": step,
             "T": chosen_T,
+            "lora_frozen": lora_frozen,
             "loss": round(tot_loss, 5),
             "ce": round(tot_ce, 5),
             "kl": round(tot_kl, 5),
@@ -502,6 +537,7 @@ def main() -> None:
             "tok_per_s": round((args.pack_len * args.grad_accum) / max(dt, 1e-6), 1),
             "sup_epochs": sched.sup_epochs,
             "expert_jaccard": out.expert_jaccard,
+            **gdiag,
         }
 
         if val_entries and (step % args.eval_every == 0 or step == args.abort_check_step or step == args.steps):

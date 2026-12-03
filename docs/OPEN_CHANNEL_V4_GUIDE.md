@@ -115,7 +115,44 @@ To make every future claim on Looped `Qwen3.8` / `Qwen3.8-Flash-Next` air-tight,
 
 ---
 
-## 4. Fast `Qwen3.8-Flash-Next` Setup (`~$22–$28` on RunPod)
+## 4. Turnkey Commands in `jasontitus/loopedqwen-next` (`~$22–$28` on RunPod)
+
+All `v4` Wide-Open-Channel primitives (`--delta-rms-match`, `--freeze-lora-steps`, `--anchor-dropout`, `VLLM_LOOPED_CONTROL_T1=1`, and MLX `delta_rms_match` support) are now implemented and unit-tested directly on `main` in [`jasontitus/loopedqwen-next`](https://github.com/jasontitus/loopedqwen-next)!
+
+```bash
+git clone https://github.com/jasontitus/loopedqwen-next.git && cd loopedqwen-next
+
+# 1. Produce Boundary-16 anchors once (unloads Prelude L0..15 + 51.2B PLE -> 87.9 GiB VRAM):
+python3 scripts/produce_fp8_anchors.py \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --dataset data/train_v21_tokenized.jsonl \
+  --out-dir /workspace/anchors_v4
+
+# 2. v4 Two-Phase Wide-Open-Channel SFT (150 LoRA-frozen scaffold steps -> 200 joint steps, L40..47 frozen):
+PYTHONPATH=src python3 scripts/train_fp8_sft.py \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --anchor-store /workspace/anchors_v4 \
+  --out-dir runs/v4_open_channel \
+  --delta-rms-match \
+  --freeze-lora-steps 150 \
+  --anchor-dropout 0.25 \
+  --lr 2e-4 --gate-lr-mult 25.0 --lora-lr 2.5e-5 \
+  --coda-lora-layers 8 --gate-lora-rank 8 \
+  --steps 350 --eval-every 50
+
+# 3. Matched Standalone T=1 LoRA Control (exact same dataset, steps, rank, and KL anchor):
+PYTHONPATH=src python3 scripts/train_fp8_sft.py \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --anchor-store /workspace/anchors_v4 \
+  --out-dir runs/v4_matched_t1_lora \
+  --control-t1 \
+  --lora-lr 2.5e-5 --coda-lora-layers 8 --gate-lora-rank 8 \
+  --steps 200 --eval-every 50
+
+# 4. Evaluate 1-Pass Same-LoRA (`48` layers, channel shut) vs Looped T=2/T=3 in vLLM 0.34.0:
+#    Arm 3 (1-Pass Same-LoRA): set VLLM_LOOPED_CONTROL_T1=1 VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
+#    Arm 4 (Looped T=2 / T=3): set VLLM_LOOPED_NUM_PASSES=2 (or 3) VLLM_LOOPED_CKPT=runs/v4_open_channel/ckpt_0350.safetensors
+```
 
 You do **not** need an 8×H200 cluster to run Phase A + Phase B on `180B` `Qwen3.8-Flash-Next`:
 

@@ -199,6 +199,8 @@ class FlashLoopConfig:
     loop_cd_rms_match: bool = True
     loop_cd_rms_mode: str = "global"  # "global" | "per_stream"
     loop_cd_thinking: bool = True
+    delta_rms_match: bool = False
+    control_t1: bool = False
 
     def __post_init__(self):
         self.dflash_tap_layers = tuple(int(x) for x in self.dflash_tap_layers)
@@ -418,19 +420,30 @@ class HCWorkspaceEntry(nn.Module):
     ``GroupedRMSNorm`` and per-stream anchor RMS scaling ``s_hat = ns * rms_s(anchor)``.
     """
 
-    def __init__(self, hidden_size: int, hc_count: int, rank: int, max_extra_passes: int, eps: float = 1e-6, s_hat_mode: str = "mul_ref_rms"):
+    def __init__(
+        self,
+        hidden_size: int,
+        hc_count: int,
+        rank: int,
+        max_extra_passes: int,
+        eps: float = 1e-6,
+        s_hat_mode: str = "mul_ref_rms",
+        delta_rms_match: bool = False,
+    ):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.hc_count = int(hc_count)
         self.s_hat_mode = str(s_hat_mode)
+        self.delta_rms_match = bool(delta_rms_match)
         hc_hidden = self.hc_count * self.hidden_size
         self.norm_s = GroupedRMSNorm(hc_hidden, self.hidden_size, eps=eps)
         self.norm_a = GroupedRMSNorm(hc_hidden, self.hidden_size, eps=eps)
         eff_rank = min(rank, hc_hidden)
+        b_scale = (1.0 / math.sqrt(eff_rank)) if self.delta_rms_match else 1e-3
         self.entry_a = (
             mx.random.normal((eff_rank, hc_hidden * 2)) * (1.0 / math.sqrt(hc_hidden * 2))
         ).astype(mx.float32)
-        self.entry_b = (mx.random.normal((hc_hidden, eff_rank)) * 1e-3).astype(mx.float32)
+        self.entry_b = (mx.random.normal((hc_hidden, eff_rank)) * b_scale).astype(mx.float32)
 
         self.g_state_base = mx.zeros((hc_hidden,), dtype=mx.float32)
         self.g_mix_base = mx.zeros((hc_hidden,), dtype=mx.float32)
@@ -480,24 +493,38 @@ class HCWorkspaceEntry(nn.Module):
             gm = gm + self.g_mix_pass[pi] + self.g_mix_rem[ri]
 
         gs_eff = mx.tanh(gs)
-        out = af + gs_eff * (s_hat - af) + gm * delta
+        if self.delta_rms_match:
+            delta_scaled = _rms_match_per_stream(delta, mx.stop_gradient(af), self.hc_count)
+            out = af + gs_eff * (s_hat - af) + mx.tanh(gm) * delta_scaled
+        else:
+            out = af + gs_eff * (s_hat - af) + gm * delta
         return out.astype(anchor.dtype)
 
 
 class HCCrossPassMixer(nn.Module):
     """Multi-stream Hyper-Connection low-rank cross-pass message from pass ``p - 1``."""
 
-    def __init__(self, hidden_size: int, hc_count: int, rank: int, max_extra_passes: int = 0, eps: float = 1e-6):
+    def __init__(
+        self,
+        hidden_size: int,
+        hc_count: int,
+        rank: int,
+        max_extra_passes: int = 0,
+        eps: float = 1e-6,
+        delta_rms_match: bool = False,
+    ):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.hc_count = int(hc_count)
+        self.delta_rms_match = bool(delta_rms_match)
         hc_hidden = self.hc_count * self.hidden_size
         self.norm = GroupedRMSNorm(hc_hidden, self.hidden_size, eps=eps)
         eff_rank = min(rank, hc_hidden)
+        b_scale = (1.0 / math.sqrt(eff_rank)) if self.delta_rms_match else 1e-3
         self.mix_a = (
             mx.random.normal((eff_rank, hc_hidden)) * (1.0 / math.sqrt(hc_hidden))
         ).astype(mx.float32)
-        self.mix_b = (mx.random.normal((hc_hidden, eff_rank)) * 1e-3).astype(mx.float32)
+        self.mix_b = (mx.random.normal((hc_hidden, eff_rank)) * b_scale).astype(mx.float32)
         self.gamma = mx.zeros((hc_hidden,), dtype=mx.float32)
         self.delta_kappa = mx.zeros((hc_hidden,), dtype=mx.float32)
         self.has_pass_gates = max_extra_passes > 0
@@ -538,7 +565,11 @@ class HCCrossPassMixer(nn.Module):
             ri = max(0, min(int(rem_idx), cap))
             g = g + self.gamma_pass[pi] + self.gamma_rem[ri]
             dk = dk + self.dkappa_pass[pi] + self.dkappa_rem[ri]
-        out = xf + dk * xf + g * delta
+        if self.delta_rms_match:
+            delta_scaled = _rms_match_per_stream(delta, mx.stop_gradient(xf), self.hc_count)
+            out = xf + mx.tanh(dk) * xf + mx.tanh(g) * delta_scaled
+        else:
+            out = xf + dk * xf + g * delta
         return out.astype(x.dtype)
 
 
@@ -632,7 +663,13 @@ class LoopedQwen38Flash(nn.Module):
 
         self.workspace_entry = (
             HCWorkspaceEntry(
-                hidden, hc_count, cfg.entry_rank, max_extra, eps=eps, s_hat_mode=cfg.s_hat_mode
+                hidden,
+                hc_count,
+                cfg.entry_rank,
+                max_extra,
+                eps=eps,
+                s_hat_mode=cfg.s_hat_mode,
+                delta_rms_match=cfg.delta_rms_match,
             )
             if cfg.mode == "gated_workspace"
             else None
@@ -656,7 +693,14 @@ class LoopedQwen38Flash(nn.Module):
             steps.append(
                 FlashCoreStep(
                     layer,
-                    HCCrossPassMixer(hidden, hc_count, cfg.mixer_rank, max_extra, eps=eps)
+                    HCCrossPassMixer(
+                        hidden,
+                        hc_count,
+                        cfg.mixer_rank,
+                        max_extra,
+                        eps=eps,
+                        delta_rms_match=cfg.delta_rms_match,
+                    )
                     if use_mixer
                     else None,
                     layer_loras,

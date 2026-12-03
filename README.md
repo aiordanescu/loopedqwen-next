@@ -53,6 +53,29 @@ curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/ins
   curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_cuda.sh | bash -s -- --test
   ```
 
+### 3. AMD Strix Halo (AMD Ryzen AI Max, ROCm — `51 tok/s` code at `T=2` on `128 GB`)
+
+Checks for a `gfx1151` GPU, `/dev/kfd`, Docker, RAM & disk; downloads TheRock `ROCm 7.14.1` for `gfx1151` (sha256-checked) and builds `@superalesha`'s [`Strata`](https://github.com/alesha-pro/Strata) engine (branch `feat/looped-qwen4exp`, `0.1.70`, which carries the loop kernel) in an `ubuntu:24.04` build container, then the `Strata` Docker image; downloads Unsloth's `UD-IQ4_XS` GGUF (3 shards, `93.7 GB`, pinned revision, sha256-checked) or reuses yours via `GGUF_DIR=...`; downloads the `268 MB` adapter (`ADAPTER=sliderforthewin` default, or `alesha`); and starts an OpenAI `/v1` server on `:8080`, printing the base URL and API key (Bearer key required). Every step is skipped when already done; re-running with new settings only recreates the container:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_strix.sh | bash
+```
+
+* **Knobs (environment variables):** `GGUF_DIR` (reuse existing shards), `ADAPTER=sliderforthewin|alesha`, `LOOP_PASSES=2..8` (`1`/`off` = stock `T=1`), `PORT`, `API_KEY` (16+ chars; generated and saved when unset), `CONTEXT` (default `128k`). Flags: `--wait`, `--no-start`, `--dry-run`, `--help`.
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jasontitus/loopedqwen-next/main/install_strix.sh | GGUF_DIR=/srv/gguf/UD-IQ4_XS ADAPTER=alesha LOOP_PASSES=3 bash
+  ```
+* **Requirements:** Ryzen AI Max (`gfx1151`) with `128 GB` (about `100 GiB` in use once loaded, `~65 GiB` of it GPU allocations; the GPU must be allowed to address that much), Linux with the `amdgpu` driver, Docker usable without `sudo`, `~140 GB` free disk for a fresh install (GGUF + ROCm SDK + build). First build: `~30–60 min`; first start tunes once and fetches the DFlash2 drafter (`~20–40 min`).
+
+| Adapter (`T=2`, `UD-IQ4_XS`, `128k` ctx) | Code (`700` tok) | Prose (`~400` tok) | TTFT (code) |
+|---|---:|---:|---:|
+| **Merged** (`sliderforthewin`, `ckpt_final`) | **`51.3 tok/s`** | **`37.3 tok/s`** | `0.19 s` |
+| `@superalesha`'s RLVR (`alesha-pro`, `ckpt_final`) | `48.2 tok/s` | `36.6 tok/s` | — |
+
+*Measured on a Ryzen AI Max+ 395 (`128 GB`, Fedora 44, Docker): one request at a time, `temperature=0`, thinking off, warm server, median of 3 runs, DFlash2 drafter on (Strata runs it for one request at a time).*
+
+*Note: `install_strix.sh` was assembled from manual steps that were each verified by hand on that box (engine build, image, both adapters, `T=2`); the script as a whole has not yet been run end to end.*
+
 <details>
 <summary><b>Manual Step-by-Step Setup (`vLLM`, `Strata`, Pre-Folded `MLX` Sidecars, & 2-GPU PyTorch)</b></summary>
 
@@ -135,7 +158,7 @@ pip install -e ".[dev]"
 pytest tests/ -v   # 18/18 unit, MLX runtime, & bit-exact dual-format roundtrip tests
 ```
 
-* `install_mac.sh` / `install_cuda.sh` — One-command Apple Silicon (`MLX` + Web Chat UI + OpenAI `/v1`) & NVIDIA (`vLLM 0.34+`) installers
+* `install_mac.sh` / `install_cuda.sh` / `install_strix.sh` — One-command Apple Silicon (`MLX` + Web Chat UI + OpenAI `/v1`), NVIDIA (`vLLM 0.34+`) & AMD Strix Halo (`Strata` + ROCm, Docker) installers
 * `mlx_flash/` & `scripts/{serve_mlx.py,run_mlx.py}` — Self-contained Apple Silicon `qwen4_exp` `MLX` runtime, MTP speculative decoding, and Browser Chat UI server
 * `src/looped_qwen_next/` — `loop_math.py`, `model.py`, `mlx_sidecar.py` (zero-PyTorch `MLX` helper), `h200_kernels.py`, `anchor_store.py`, `infer_cache.py`
 * `vllm_looped_qwen4_exp/` — Out-of-tree `vLLM 0.34+` V1 Hybrid-Cache + PLE CPU-offload plugin (`TP=1, 2` & CUDA-Graph hot-reload safe)

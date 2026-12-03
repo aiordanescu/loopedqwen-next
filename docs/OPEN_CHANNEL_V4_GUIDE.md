@@ -150,7 +150,7 @@ PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --delta-rms-match \
   --freeze-lora-steps 70 \
   --anchor-dropout 0.25 \
-  --lr 2e-4 --gate-lr-mult 5.0 --warmup-steps 25 --lora-lr 1.5e-5 \
+  --lr 2.5e-4 --gate-lr-mult 10.0 --warmup-steps 25 --lora-lr 1.5e-5 \
   --coda-lora-layers 8 --gate-lora-rank 8 \
   --steps 140 --eval-every 35 --abort-check-step 70 --abort-min-loop-gain 0.015
 
@@ -163,7 +163,7 @@ PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --delta-rms-match \
   --freeze-lora-steps 150 \
   --anchor-dropout 0.25 \
-  --lr 2e-4 --gate-lr-mult 5.0 --warmup-steps 25 --lora-lr 2.5e-5 \
+  --lr 2.5e-4 --gate-lr-mult 10.0 --warmup-steps 25 --lora-lr 2.5e-5 \
   --coda-lora-layers 8 --gate-lora-rank 8 \
   --steps 350 --eval-every 50
 

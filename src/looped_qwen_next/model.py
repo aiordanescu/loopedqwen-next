@@ -981,14 +981,15 @@ class LoopedQwen4Exp(nn.Module):
         lora_all_params: List[nn.Parameter] = []
         lora_by_scale: Dict[float, List[nn.Parameter]] = {}
 
-        # Only primary cross-pass base gates (`g_state_base`, `g_mix_base`, `gamma`) get `gate_lr_mult`.
-        # Keeping `*_pass` / `*_rem` offsets and multiplicative `delta_kappa*` at `base_lr` avoids a 3x
-        # early Adam sign-step pile-up and prevents `(1 + tanh(dkappa))^L` residual-norm overshoot!
-        fast_gate_suffixes = (
-            "g_state_base",
-            "g_mix_base",
-            "gamma",
-        )
+        # Physically grounded v4 Open-Channel gate learning rates (verified live on H200):
+        # 1. ONLY `g_state_base` gets `base_lr * gate_lr_mult` (noise-free L31->L16 state carry `s_hat`).
+        # 2. `g_mix_base` gets `base_lr` (co-paced 1:1 with `entry_a/b` as `B @ A` rotates out of random init).
+        # 3. `mixer.gamma` gets `base_lr / sqrt(N_mixers)` (prevents additive random-projection shock).
+        # 4. `*_pass` / `*_rem` offsets, multiplicative `delta_kappa*`, and `.weight` norms get `0.4 * base_lr`
+        #    (eliminates 3x Adam sign-step pile-up and `(1 + tanh(dkappa))^L` residual-norm drift).
+        state_gate_params: List[nn.Parameter] = []
+        gmix_gate_params: List[nn.Parameter] = []
+        gamma_gate_params: List[nn.Parameter] = []
         slow_gate_suffixes = (
             "g_state_pass",
             "g_state_rem",
@@ -1002,13 +1003,20 @@ class LoopedQwen4Exp(nn.Module):
             "pass_delta",
             "rem_delta",
         )
-        norm_suffixes = (".weight",)  # GroupedRMSNorm weights inside entry/mixers (wd=0, base_lr)
+        norm_suffixes = (".weight",)  # GroupedRMSNorm weights inside entry/mixers (wd=0)
         mixer_suffixes = ("entry_a", "entry_b", "mix_a", "mix_b")
         norm_params: List[nn.Parameter] = []
         slow_gate_params: List[nn.Parameter] = []
 
         for name, param in self.trainable_named_parameters():
-            if name.endswith(fast_gate_suffixes):
+            if name.endswith("g_state_base"):
+                state_gate_params.append(param)
+                gate_params.append(param)
+            elif name.endswith("g_mix_base"):
+                gmix_gate_params.append(param)
+                gate_params.append(param)
+            elif name.endswith(".gamma"):
+                gamma_gate_params.append(param)
                 gate_params.append(param)
             elif name.endswith(slow_gate_suffixes):
                 slow_gate_params.append(param)
@@ -1028,25 +1036,46 @@ class LoopedQwen4Exp(nn.Module):
                         mult = round(math.sqrt(h_ref / out_dim), 4)
                 lora_by_scale.setdefault(mult, []).append(param)
 
-        excluded = set(id(p) for p in norm_params) | set(id(p) for p in slow_gate_params)
-        pure_gate_params = [p for p in gate_params if id(p) not in excluded]
+        n_mixers = max(1, len(gamma_gate_params))
+        gamma_lr = float(base_lr) / math.sqrt(float(n_mixers))
+        slow_lr = float(base_lr) * 0.4
         groups: List[dict] = []
-        if pure_gate_params:
+        if state_gate_params:
             groups.append(
                 {
-                    "params": pure_gate_params,
+                    "params": state_gate_params,
                     "lr": float(base_lr) * float(gate_lr_mult),
                     "base_lr": float(base_lr) * float(gate_lr_mult),
                     "weight_decay": 0.0,
-                    "group_name": "gates",
+                    "group_name": "gates_state",
+                }
+            )
+        if gmix_gate_params:
+            groups.append(
+                {
+                    "params": gmix_gate_params,
+                    "lr": float(base_lr),
+                    "base_lr": float(base_lr),
+                    "weight_decay": 0.0,
+                    "group_name": "gates_gmix",
+                }
+            )
+        if gamma_gate_params:
+            groups.append(
+                {
+                    "params": gamma_gate_params,
+                    "lr": gamma_lr,
+                    "base_lr": gamma_lr,
+                    "weight_decay": 0.0,
+                    "group_name": "gates_gamma",
                 }
             )
         if slow_gate_params or norm_params:
             groups.append(
                 {
                     "params": slow_gate_params + norm_params,
-                    "lr": float(base_lr),
-                    "base_lr": float(base_lr),
+                    "lr": slow_lr,
+                    "base_lr": slow_lr,
                     "weight_decay": 0.0,
                     "group_name": "entry_norms",
                 }

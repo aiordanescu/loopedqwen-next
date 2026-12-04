@@ -1607,6 +1607,66 @@ def test_mlx_sidecar_helper_parity_and_vllm_zero_ckpt_guard(tmp_path: Path, monk
         assert np.max(np.abs(ref_mx - got_mx)) < 2e-2
 
 
+def test_sliced_lora_linear_fused_addmm_parity_and_ptr_invariance():
+    from vllm_looped_qwen4_exp.layers import SlicedLoRALinear
+
+    g = torch.Generator().manual_seed(123)
+    base = torch.nn.Linear(64, 96, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        base.weight.copy_(torch.randn((96, 64), generator=g, dtype=torch.float32).to(torch.bfloat16) * 0.1)
+
+    slices = [
+        (0, 32, torch.randn((64, 8), generator=g, dtype=torch.bfloat16) * 0.2, torch.randn((8, 32), generator=g, dtype=torch.bfloat16) * 0.2),
+        (32, 64, torch.randn((64, 8), generator=g, dtype=torch.bfloat16) * 0.2, torch.randn((8, 32), generator=g, dtype=torch.bfloat16) * 0.2),
+        (64, 96, torch.randn((64, 8), generator=g, dtype=torch.bfloat16) * 0.2, torch.randn((8, 32), generator=g, dtype=torch.bfloat16) * 0.2),
+    ]
+    fused_mod = SlicedLoRALinear(base, slices, fp32_eval=False)
+    ref_mod = SlicedLoRALinear(base, slices, fp32_eval=True)
+    assert fused_mod._has_fused
+    assert "_fused_a_t" not in fused_mod.state_dict()
+
+    for x in (
+        torch.randn((11, 64), generator=g, dtype=torch.bfloat16),
+        torch.randn((2, 7, 64), generator=g, dtype=torch.bfloat16),
+        torch.randn((5, 128), generator=g, dtype=torch.bfloat16)[:, ::2],
+        torch.empty((0, 64), dtype=torch.bfloat16),
+    ):
+        y_f = fused_mod(x)
+        y_r = ref_mod(x)
+        assert y_f.shape == y_r.shape and y_f.dtype == torch.bfloat16
+        if x.numel() > 0:
+            peak = float(y_r.float().abs().max().item())
+            assert float((y_f.float() - y_r.float()).abs().max().item()) <= max(1e-3, 1e-2 * peak)
+
+    # Partial slice `(0, 64)` inside `(0, 96)` preserves `[64:96]` bitwise
+    part_mod = SlicedLoRALinear(base, slices[:2], fp32_eval=False)
+    part_ref = SlicedLoRALinear(base, slices[:2], fp32_eval=True)
+    assert part_mod._has_fused
+    x_p = torch.randn((9, 64), generator=g, dtype=torch.bfloat16)
+    yp_f, yp_r, yp_base = part_mod(x_p), part_ref(x_p), base(x_p)
+    assert torch.equal(yp_f[:, 64:], yp_base[:, 64:])
+    assert float((yp_f.float() - yp_r.float()).abs().max().item()) <= 1e-2 * float(yp_r.float().abs().max().item())
+
+    ptrs = (
+        fused_mod.a_t_0.data_ptr(),
+        fused_mod.b_t_0.data_ptr(),
+        fused_mod._fused_a_t.data_ptr(),
+        fused_mod._fused_b_t.data_ptr(),
+    )
+    fused_mod.zero_slices_()
+    assert torch.equal(fused_mod(x_p), yp_base)
+    fused_mod.update_slices_(slices[:1], allow_partial=True)
+    assert torch.equal(fused_mod(x_p)[:, 32:], yp_base[:, 32:])
+    fused_mod.update_slices_(slices, allow_partial=False)
+    assert (
+        fused_mod.a_t_0.data_ptr(),
+        fused_mod.b_t_0.data_ptr(),
+        fused_mod._fused_a_t.data_ptr(),
+        fused_mod._fused_b_t.data_ptr(),
+    ) == ptrs
+
+
+
 
 
 

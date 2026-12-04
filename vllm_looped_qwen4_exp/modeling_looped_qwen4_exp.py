@@ -373,7 +373,7 @@ def attach_or_update_qwen4_layer_loras(
     pfx = f"layers.{layer_idx}"
     is_row_tp = tp_size > 1
 
-    def _fold(subkey: str, shard_mode: str):
+    def _fold(subkey: str, shard_mode: str, col_blocks=None):
         pair = fold_lora_pair_tp(
             tensors,
             f"{pfx}.{subkey}",
@@ -385,6 +385,7 @@ def attach_or_update_qwen4_layer_loras(
             tp_rank=tp_rank,
             tp_size=tp_size,
             shard_mode=shard_mode,
+            col_blocks=col_blocks,
             dtype=dtype,
         )
         return (pair[0].to(device), pair[1].to(device)) if pair is not None else None
@@ -417,7 +418,10 @@ def attach_or_update_qwen4_layer_loras(
         qkv_local = 2 * key_dim + val_dim
         nv_local = text_cfg.linear_num_value_heads // tp_size
 
-        p_qkv = _fold("linear_attn.in_proj_qkv", "col")
+        # LoRA-B rows of the fused projection are [Q | K | V] over all heads; under TP rank r owns [Q_r | K_r | V_r].
+        k_all = text_cfg.linear_num_key_heads * text_cfg.linear_key_head_dim
+        v_all = text_cfg.linear_num_value_heads * text_cfg.linear_value_head_dim
+        p_qkv = _fold("linear_attn.in_proj_qkv", "col", col_blocks=(k_all, k_all, v_all))
         p_z = _fold("linear_attn.in_proj_z", "col")
         if hasattr(la, "in_proj_qkvz"):
             sl = []

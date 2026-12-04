@@ -282,13 +282,14 @@ class FourStreamWorkspaceEntry(nn.Module):
         gs, gm = self.effective_gates(p_eff, r_eff)
         if anchor_only:
             # Isolate static extra-depth compute from recurrent state carry: discard s_prev completely.
+            if self.delta_rms_match:
+                # rms_match() is scale-invariant in delta: zeroing ns cannot shrink the injection, it only re-aims it
+                # at full |tanh(g_mix)| * RMS(anchor). A state-free v4 pass therefore starts from the bare anchor.
+                return anchor
             zeros_ns = torch.zeros_like(na)
             cat_flat = torch.cat([zeros_ns.flatten(-2), na.flatten(-2)], dim=-1)
             delta = F.linear(F.linear(cat_flat, self.entry_a), self.entry_b).reshape_as(af)
-            if self.delta_rms_match:
-                out = af + torch.tanh(gm) * rms_match(delta, ref_af, eps=self.norm_s.eps)
-            else:
-                out = af + gm * delta
+            out = af + gm * delta
             return out.flatten(-2).to(orig_dtype)
 
         sf = s_prev.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()
@@ -615,7 +616,8 @@ class ChunkedHeadCEKLStop(torch.autograd.Function):
 
                     top_logp_s = logp_s.gather(-1, top_idx)
                     top_p_s = p_s.gather(-1, top_idx)
-                    rem_p_s = torch.clamp(1.0 - top_p_s.sum(dim=-1, keepdim=True), min=1e-12)
+                    # `1 - sum(128 float32 probs)` is resolved to ~1e-7 at best: floor it there, not at 1e-12.
+                    rem_p_s = torch.clamp(1.0 - top_p_s.sum(dim=-1, keepdim=True), min=1e-6)
 
                     kl_tok = torch.sum(top_p_t * (top_logp_t - top_logp_s), dim=-1, keepdim=True)
                     rem_term = torch.where(
@@ -817,7 +819,8 @@ class _WeightedChunkedHeadFn(torch.autograd.Function):
 
                     top_logp_s = logp_s.gather(-1, top_idx)
                     top_p_s = p_s.gather(-1, top_idx)
-                    rem_p_s = torch.clamp(1.0 - top_p_s.sum(dim=-1, keepdim=True), min=1e-12)
+                    # Same float32 floor as in ChunkedHeadCEKLStop above.
+                    rem_p_s = torch.clamp(1.0 - top_p_s.sum(dim=-1, keepdim=True), min=1e-6)
 
                     kl_tok = torch.sum(top_p_t * (top_logp_t - top_logp_s), dim=-1, keepdim=True)
                     rem_term = torch.where(

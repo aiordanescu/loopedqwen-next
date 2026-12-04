@@ -209,7 +209,11 @@ def run_rlvr_on_loaded_actor(
             step_rewards.extend(raw_r)
 
             mean_r = sum(raw_r) / max(1, len(raw_r))
-            std_r = math.sqrt(sum((x - mean_r) ** 2 for x in raw_r) / max(1, len(raw_r)))
+            # Scale by the spread of the UN-bonused rewards. Z-scoring the bonused vector cancels the bonus:
+            # within a group it only raises the "pass" level, and z-scores ignore that.
+            base_r = [r_val for r_val, _ in r_t3_full]
+            mean_b = sum(base_r) / max(1, len(base_r))
+            std_r = math.sqrt(sum((x - mean_b) ** 2 for x in base_r) / max(1, len(base_r)))
             if std_r < 1e-6:
                 continue
 

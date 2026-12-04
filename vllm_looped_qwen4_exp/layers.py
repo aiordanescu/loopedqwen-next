@@ -202,6 +202,7 @@ def fold_lora_pair_tp(
     tp_size: int = 1,
     shard_mode: str = "none",  # "none" | "col" (split out_dim) | "row" (split in_dim; divide B by tp_size? No: RowParallel all-reduces sum over ranks, so split A along in_dim and keep full B -> sum_r (x_r @ A_r^T) @ B^T == (x @ A^T) @ B^T!)
     dtype: torch.dtype = torch.bfloat16,
+    col_blocks: Optional[Sequence[int]] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Fold `(lora_a, lora_b, pass_delta, rem_delta)` into `(a_t [in_local, r], b_eff_t [r, out_local])`.
 
@@ -238,8 +239,17 @@ def fold_lora_pair_tp(
 
     if tp_size > 1:
         if shard_mode == "col":
-            per = b_eff.shape[0] // tp_size
-            b_eff = b_eff[tp_rank * per : (tp_rank + 1) * per, :]
+            # A fused projection ([Q | K | V]) is sharded per sub-projection, never as one flat block: rank r
+            # owns [Q_r | K_r | V_r]. Slice each block of B separately and re-concatenate in the same order.
+            blocks = tuple(int(n) for n in col_blocks) if col_blocks else (int(b_eff.shape[0]),)
+            if sum(blocks) != int(b_eff.shape[0]):
+                raise ValueError(f"{key_prefix}: col_blocks={blocks} do not sum to {b_eff.shape[0]} LoRA-B rows")
+            parts, off = [], 0
+            for n in blocks:
+                per = n // tp_size
+                parts.append(b_eff[off + tp_rank * per : off + (tp_rank + 1) * per, :])
+                off += n
+            b_eff = torch.cat(parts, dim=0)
         elif shard_mode == "row":
             per = a.shape[1] // tp_size
             a = a[:, tp_rank * per : (tp_rank + 1) * per]

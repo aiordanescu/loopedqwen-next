@@ -933,7 +933,7 @@ def test_v2_upgrades_compaction_router_lora_and_pipeline_packed():
 
     groups, _, _ = m_v2.parameter_groups(base_lr=1e-4, lora_lr=2.5e-5, gate_lr_mult=15.0, scale_lora_by_out_dim=True)
     gnames = [g["group_name"] for g in groups]
-    assert "gates" in gnames and "entry_mixers" in gnames and any(x.startswith("lora_x") for x in gnames)
+    assert any(x.startswith("gates") for x in gnames) and "entry_mixers" in gnames and any(x.startswith("lora_x") for x in gnames)
     # QSA q_proj has out_features = 4 * 32 * 2 = 256 > hidden_size=64 -> scaled by sqrt(64/256) = 0.5!
     assert "lora_x0.5" in gnames
 

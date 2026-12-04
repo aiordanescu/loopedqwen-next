@@ -1223,6 +1223,8 @@ class LoopedQwen38Flash(nn.Module):
         out = x
         n_core = len(self.core_steps)
         for i, (step, step_cache) in enumerate(zip(self.core_steps, pass_caches)):
+            if next_taps_out is not None:
+                next_taps_out.append(out)  # pre-layer, pre-mixer tap (matches model.py and the vLLM plugin)
             m_src = (
                 prev_taps[i]
                 if (cfg.mixer_source == "layer_tap" and prev_taps is not None)
@@ -1234,9 +1236,6 @@ class LoopedQwen38Flash(nn.Module):
                 out = checkpoint_module(step)(out, m_src, p_idx, rem_idx, ssm_mask, None, max_slot)
             else:
                 out = step(out, m_src, p_idx, rem_idx, ssm_mask, step_cache, max_slot=max_slot)
-
-            if next_taps_out is not None:
-                next_taps_out.append(out)
 
             if i == n_core - 1 and cfg.mode == "residual_refine" and not ablate:
                 rg_idx = p - 1
@@ -1443,8 +1442,8 @@ class LoopedQwen38Flash(nn.Module):
                     out = anchor
                     cur_taps: List[mx.array] = []
                     for i0, (lyr0, c0) in enumerate(zip(self.core_layers, pass_caches)):
-                        out = lyr0(out, input_ids=None, ssm_mask=ssm_m0, cache=c0)
                         cur_taps.append(out)
+                        out = lyr0(out, input_ids=None, ssm_mask=ssm_m0, cache=c0)
                         lid0 = cfg.core_start + i0
                         if pass_cap is not None and lid0 in pass_cap:
                             captured[lid0] = self._contract_tap(lid0, out, apply_bridge=False)

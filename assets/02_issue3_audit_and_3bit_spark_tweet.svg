@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090F1D"/>
+      <stop offset="55%" stop-color="#0E172B"/>
+      <stop offset="100%" stop-color="#091020"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="25%" cy="0%" r="65%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="675" fill="url(#bgGrad)"/>
+  <rect width="1200" height="675" fill="url(#topGlow)"/>
+  <rect x="32" y="22" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  <text x="50" y="31" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1.2" fill="#38BDF8">OPEN-SOURCE AUDIT &amp; REPLICATION · JASONTITUS/LOOPEDQWEN-NEXT#3</text>
+  <rect x="786" y="14" width="382" height="25" rx="12.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="977" y="30.5" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.5" fill="#34D399">POST-UPDATE DATA · DEC 4 PATCH + 3-BIT SPARK</text>
+  <text x="32" y="64" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="25.5" font-weight="800" fill="#F8FAFC" letter-spacing="-0.4">Looped Qwen3.8-Flash-Next: Post-Fix Audit &amp; 3-Bit DGX Spark Results</text>
+  <text x="32" y="90" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" fill="#E2E8F0">0/336 headline score shift under symmetric finish_reason == "stop" · +13.3 pp greedy &amp; 92.5% LCBv6 on 1x 3-bit DGX Spark (@tedinoue)</text>
+  <line x1="32" y1="104" x2="1168" y2="104" stroke="#28395E" stroke-width="1"/>
+  <rect x="32" y="118" width="558" height="404" rx="14" fill="#111A2E" stroke="#28395E" stroke-width="1.2"/>
+  <text x="48" y="145" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#38BDF8">1. H200 FP8 (336 ITEMS): PRE-UPDATE VS. POST-FIX (A6 STOP RULE)</text>
+  <rect x="48" y="156" width="11" height="10" rx="2" fill="#475569"/>
+  <text x="64" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" fill="#94A3B8">Stock T=1</text>
+  <rect x="138" y="156" width="11" height="10" rx="2" fill="url(#cyanGrad)"/>
+  <text x="154" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" fill="#E2E8F0">Pre-Update (Dec 1)</text>
+  <rect x="280" y="156" width="11" height="10" rx="2" fill="url(#greenGrad)"/>
+  <text x="296" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#34D399">Post-Update (Dec 4, Symmetric Stop)</text>
+  <line x1="48" y1="175" x2="574" y2="175" stroke="#28395E" stroke-width="1"/>
+  <line x1="196.0" y1="182" x2="196.0" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="196.0" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">50%</text>
+  <line x1="278.5" y1="182" x2="278.5" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="278.5" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">75%</text>
+  <line x1="361.0" y1="182" x2="361.0" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="361.0" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">100%</text>
+  <text x="48" y="204" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">AIME 2025</text>
+  <text x="48" y="220" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=30 · &lt;think&gt; 24k</text>
+  <rect x="196" y="191" width="43.9" height="10" rx="2.5" fill="#475569"/>
+  <text x="244.9" y="199.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">63.3%</text>
+  <rect x="196" y="204" width="121.1" height="10" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="322.1" y="212.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="600" fill="#E2E8F0">86.7%</text>
+  <rect x="196" y="217" width="121.1" height="10" rx="2.5" fill="url(#greenGrad)"/>
+  <text x="322.1" y="225.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#34D399">86.7%</text>
+  <text x="574" y="213" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" font-weight="700" fill="#34D399">0 delta (+23.3 pp)</text>
+  <text x="48" y="259" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">GPQA-Diamond</text>
+  <text x="48" y="275" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=50 · &lt;think&gt; 24k</text>
+  <rect x="196" y="246" width="99.0" height="10" rx="2.5" fill="#475569"/>
+  <text x="300.0" y="254.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">80.0%</text>
+  <rect x="196" y="259" width="138.6" height="10" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="339.6" y="267.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="600" fill="#E2E8F0">92.0%</text>
+  <rect x="196" y="272" width="138.6" height="10" rx="2.5" fill="url(#greenGrad)"/>
+  <text x="339.6" y="280.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#34D399">92.0%</text>
+  <text x="574" y="268" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" font-weight="700" fill="#34D399">0 delta (+12.0 pp)</text>
+  <text x="48" y="314" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">LiveCodeBench v6</text>
+  <text x="48" y="330" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=40 · &lt;think&gt; 24k</text>
+  <rect x="196" y="301" width="24.8" height="10" rx="2.5" fill="#475569"/>
+  <text x="225.8" y="309.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">57.5%</text>
+  <rect x="196" y="314" width="99.0" height="10" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="300.0" y="322.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="600" fill="#E2E8F0">80.0%</text>
+  <rect x="196" y="327" width="99.0" height="10" rx="2.5" fill="url(#greenGrad)"/>
+  <text x="300.0" y="335.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#34D399">80.0%</text>
+  <text x="574" y="323" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" font-weight="700" fill="#34D399">0 delta (+22.5 pp)</text>
+  <text x="48" y="369" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">HumanEval+ Direct</text>
+  <text x="48" y="385" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=164 · no &lt;think&gt;</text>
+  <rect x="196" y="356" width="148.8" height="10" rx="2.5" fill="#475569"/>
+  <text x="349.8" y="364.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">95.1%</text>
+  <rect x="196" y="369" width="144.9" height="10" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="345.9" y="377.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="600" fill="#E2E8F0">93.9%</text>
+  <rect x="196" y="382" width="144.9" height="10" rx="2.5" fill="url(#greenGrad)"/>
+  <text x="345.9" y="390.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#34D399">93.9%</text>
+  <text x="574" y="378" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" font-weight="700" fill="#34D399">0 delta (+4W/0L vs v3)</text>
+  <rect x="40" y="404" width="540" height="50" rx="8" fill="#16223B" opacity="0.72"/>
+  <text x="48" y="424" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">All 336 Pooled</text>
+  <text x="48" y="440" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">Merged v3.1 (T=3/2)</text>
+  <rect x="196" y="411" width="97.3" height="10" rx="2.5" fill="#475569"/>
+  <text x="298.4" y="419.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">79.5%</text>
+  <rect x="196" y="424" width="116.8" height="10" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="317.8" y="432.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="600" fill="#E2E8F0">85.4%</text>
+  <rect x="196" y="437" width="116.8" height="10" rx="2.5" fill="url(#greenGrad)"/>
+  <text x="317.8" y="445.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#34D399">85.4%</text>
+  <text x="574" y="433" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" font-weight="700" fill="#34D399">0/336 shift (+5.9 pp)</text>
+  <text x="48" y="507" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.0" fill="#94A3B8">Ablation check: Option-A ckpt_0025 Direct52 31/52 -&gt; 30/52 (-1 cap); SFT-v2.1 32/52 unchanged.</text>
+  <rect x="610" y="118" width="558" height="404" rx="14" fill="#111A2E" stroke="#28395E" stroke-width="1.2"/>
+  <text x="626" y="145" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#A78BFA">2. INDEPENDENT 3-BIT DGX SPARK REPLICATION (@TEDINOUE HIBANA)</text>
+  <rect x="626" y="156" width="11" height="10" rx="2" fill="#475569"/>
+  <text x="642" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" fill="#94A3B8">3-Bit T=1 Control</text>
+  <rect x="754" y="156" width="11" height="10" rx="2" fill="url(#violetGrad)"/>
+  <text x="770" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#A78BFA">3-Bit Looped T=2 (Greedy)</text>
+  <rect x="942" y="156" width="11" height="10" rx="2" fill="url(#amberGrad)"/>
+  <text x="958" y="165" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#FBBF24">Patched Auto (temp=1.0)</text>
+  <line x1="626" y1="175" x2="1152" y2="175" stroke="#28395E" stroke-width="1"/>
+  <line x1="796.0" y1="182" x2="796.0" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="796.0" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">40%</text>
+  <line x1="868.0" y1="182" x2="868.0" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="868.0" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">70%</text>
+  <line x1="940.0" y1="182" x2="940.0" y2="466" stroke="#1E2D4D" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="940.0" y="482" text-anchor="middle" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.2" fill="#94A3B8">100%</text>
+  <text x="626" y="204" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">LiveCodeBench v6</text>
+  <text x="626" y="220" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=40 · W3 + fp32 SSM</text>
+  <rect x="772" y="191" width="18.0" height="10" rx="2.5" fill="#475569"/>
+  <text x="795.0" y="199.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">37.5%</text>
+  <rect x="772" y="204" width="84.0" height="10" rx="2.5" fill="url(#violetGrad)"/>
+  <text x="861.0" y="212.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#A78BFA">65.0%</text>
+  <rect x="772" y="217" width="150.0" height="10" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="927.0" y="225.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#FBBF24">92.5%</text>
+  <text x="1152" y="213" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.0" font-weight="700" fill="#A78BFA">+27.5 pp · 37/40 samp.</text>
+  <text x="626" y="259" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">AIME 2025</text>
+  <text x="626" y="275" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=30 · W3 + fp32 SSM</text>
+  <rect x="772" y="246" width="120.0" height="10" rx="2.5" fill="#475569"/>
+  <text x="897.0" y="254.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">80.0%</text>
+  <rect x="772" y="259" width="136.1" height="10" rx="2.5" fill="url(#violetGrad)"/>
+  <text x="913.1" y="267.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#A78BFA">86.7%</text>
+  <rect x="772" y="272" width="144.0" height="10" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="921.0" y="280.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#FBBF24">90.0%</text>
+  <text x="1152" y="268" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.0" font-weight="700" fill="#A78BFA">26/30 grd · 27/30 samp.</text>
+  <text x="626" y="314" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">GPQA-Diamond</text>
+  <text x="626" y="330" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">n=50 · W3 + fp32 SSM</text>
+  <rect x="772" y="301" width="134.4" height="10" rx="2.5" fill="#475569"/>
+  <text x="911.4" y="309.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">86.0%</text>
+  <rect x="772" y="314" width="148.8" height="10" rx="2.5" fill="url(#violetGrad)"/>
+  <text x="925.8" y="322.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#A78BFA">92.0%</text>
+  <rect x="772" y="327" width="148.8" height="10" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="925.8" y="335.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#FBBF24">92.0%</text>
+  <text x="1152" y="323" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.0" font-weight="700" fill="#A78BFA">46/50 (92.0%) in 3-bit!</text>
+  <rect x="618" y="349" width="540" height="50" rx="8" fill="#16223B" opacity="0.72"/>
+  <text x="626" y="369" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">Deep &lt;think&gt; (120)</text>
+  <text x="626" y="385" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">AIME + GPQA + LCBv6</text>
+  <rect x="772" y="356" width="91.9" height="10" rx="2.5" fill="#475569"/>
+  <text x="868.9" y="364.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">68.3%</text>
+  <rect x="772" y="369" width="124.1" height="10" rx="2.5" fill="url(#violetGrad)"/>
+  <text x="901.1" y="377.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#A78BFA">81.7%</text>
+  <rect x="772" y="382" width="148.1" height="10" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="925.1" y="390.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#FBBF24">91.7%</text>
+  <text x="1152" y="378" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.0" font-weight="700" fill="#A78BFA">+13.3 pp (p=0.0025)</text>
+  <rect x="618" y="404" width="540" height="50" rx="8" fill="#16223B" opacity="0.72"/>
+  <text x="626" y="424" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">All 336 (Auto-Route)</text>
+  <text x="626" y="440" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="10.6" fill="#94A3B8">Direct-&gt;T=1, Think-&gt;T=2</text>
+  <rect x="772" y="411" width="122.9" height="10" rx="2.5" fill="#475569"/>
+  <text x="899.9" y="419.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="500" fill="#94A3B8">81.2%</text>
+  <rect x="772" y="424" width="134.4" height="10" rx="2.5" fill="url(#violetGrad)"/>
+  <text x="911.4" y="432.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#A78BFA">86.0%</text>
+  <rect x="772" y="437" width="136.6" height="10" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="913.6" y="445.8" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.6" font-weight="700" fill="#FBBF24">86.9%</text>
+  <text x="1152" y="433" text-anchor="end" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="10.0" font-weight="700" fill="#A78BFA">289/336 · 292/336 samp.</text>
+  <text x="626" y="507" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="9.0" fill="#94A3B8">1x DGX Spark (GB10, 3-bit experts): LCBv6 sampled = 10/10 Easy, 12/12 Med, 15/18 Hard (-37% tok).</text>
+  <rect x="32" y="536" width="368" height="96" rx="11" fill="#111A2E" stroke="#34D399" stroke-width="1.2"/>
+  <text x="47" y="560" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#34D399">11/11 AUDIT FIXES MERGED &amp; PUSHED</text>
+  <text x="47" y="585" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">A1 neg-LR guard, A2 rms_match anchor_only, A3 RLVR spread,</text>
+  <text x="47" y="606" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">A5 TP [Q|K|V] slice, A6 symmetric &#x27;stop&#x27;, A8-A11.</text>
+  <rect x="416" y="536" width="368" height="96" rx="11" fill="#111A2E" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="431" y="560" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">DAY-0 HIBANA SIDECAR CONTRACT: OK</text>
+  <text x="431" y="585" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Re-exported default_t2 &amp; default_t3 with v4 keys,</text>
+  <text x="431" y="606" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">loop_cd_ref=&#x27;first&#x27;, loop_cd_omega=0.0, check_loop_sidecar.py.</text>
+  <rect x="800" y="536" width="368" height="96" rx="11" fill="#111A2E" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="815" y="560" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#A78BFA">DYNAMIC ROUTER + QWEN4-35B 40L WINDOW</text>
+  <text x="815" y="585" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Single-server Direct-&gt;T=1 / Think-&gt;T=2 hits 86.0%-86.9%;</text>
+  <text x="815" y="606" font-family="SF Pro Display, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Qwen4-35B adopts L12..27, mixers 15/19/23/27, coda_lora=4.</text>
+  <text x="32" y="656" font-family="SF Mono, JetBrains Mono, Menlo, monospace" font-size="11" fill="#94A3B8">Weights &amp; Day-0 Hibana/MLX sidecars: huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next · Code &amp; 11 fixes: github.com/jasontitus/loopedqwen-next</text>
+</svg>

@@ -1161,6 +1161,11 @@ class LoopedQwen4Exp(nn.Module):
                 "delta_rms_match": bool(lcfg.delta_rms_match),
                 "loop_cd_omega": float(lcfg.loop_cd_omega),
                 "loop_cd_ref": str(lcfg.loop_cd_ref),
+                "loop_cd_rms_match": bool(lcfg.loop_cd_rms_match),
+                "loop_cd_rms_mode": str(lcfg.loop_cd_rms_mode),
+                "mixer_layers": [int(x) for x in lcfg.mixer_layers],
+                "mixer_source": str(lcfg.mixer_source),
+                "s_hat_mode": str(lcfg.s_hat_mode),
             },
         }
         if extra_meta:
@@ -1236,6 +1241,17 @@ class LoopedQwen4Exp(nn.Module):
                 raise KeyError(
                     f"Loop checkpoint key mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}"
                 )
+            bad_shape = sorted(
+                k for k, p in param_map.items() if k in loaded and tuple(loaded[k].shape) != tuple(p.shape)
+            )
+            if bad_shape:
+                msg = (
+                    f"Loop checkpoint shape mismatch on {len(bad_shape)} tensors, e.g. {bad_shape[0]}: "
+                    f"ckpt {tuple(loaded[bad_shape[0]].shape)} vs model {tuple(param_map[bad_shape[0]].shape)}"
+                )
+                if strict:
+                    raise ValueError(msg)
+                print(f"[load_loop_checkpoint] WARNING: {msg}; those tensors keep their init values", flush=True)
             with torch.no_grad():
                 for k, p in param_map.items():
                     if k in loaded and tuple(loaded[k].shape) == tuple(p.shape):

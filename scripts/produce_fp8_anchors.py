@@ -55,11 +55,14 @@ def main() -> None:
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
-    # Auto-detect VRAM: on >=115 GB H200/B200 keep 51.2 GiB PLE in HBM (`~95.7 GiB`); on 80-96 GB GPUs (`RTX PRO 6000` / `H100 NVL`)
-    # keep PLE in host RAM (`~44.5 GiB` VRAM) so Prelude runs cleanly on ANY >=80 GB GPU!
+    # Auto-detect VRAM: on >=115 GB H200/B200 (48L Flash-Next) or >=65 GB H100/NVL (40L Qwen4-35B-A3B, 20.5 GiB PLE + 10.5 GiB L0..11),
+    # keep PLE in HBM; otherwise park PLE in host RAM so Prelude runs cleanly on any GPU!
+    raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+    n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", 48))
+    ple_hbm_floor = 65.0 if n_layers_cfg <= 40 else 115.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
-    ple_dev = device if (device.type != "cuda" or vram_gib >= 115.0) else torch.device("cpu")
-    print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} ple_device={ple_dev}", flush=True)
+    ple_dev = device if (device.type != "cuda" or vram_gib >= ple_hbm_floor) else torch.device("cpu")
+    print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} layers={n_layers_cfg} ple_device={ple_dev}", flush=True)
 
     base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
@@ -69,7 +72,13 @@ def main() -> None:
         device=device,
         ple_device=ple_dev,
     )
+    assert args.core_start % 4 == 0 and args.core_start >= 4, f"core_start={args.core_start} must be a multiple of 4 >= 4"
+    assert all((int(pid) - 1) < args.core_start for pid in (getattr(base_lm.config, "ple_layer_ids", None) or ())), (
+        f"All ple_layer_ids {getattr(base_lm.config, 'ple_layer_ids', None)} must stay inside prelude < {args.core_start}"
+    )
     loop_cfg = LoopNextConfig(
+        hidden_size=int(base_lm.config.hidden_size),
+        hc_count=int(base_lm.config.hc_count),
         core_start=args.core_start,
         core_end=args.core_start,
         mixer_layers=(),

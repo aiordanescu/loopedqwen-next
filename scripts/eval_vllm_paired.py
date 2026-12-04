@@ -113,7 +113,8 @@ def _grade_single(args: Tuple[Dict[str, Any], str, int, int, str, float, int, Di
         if math_equiv(info.get("pred"), info.get("gold")):
             ok = True
             info["equiv_regraded"] = True
-    passed = bool(ok and mode_ok)
+    # Same rule as the Stock T=1 grader (studio_qwen4_runner.py:401): a truncated generation is never a pass.
+    passed = bool(ok and mode_ok and finish_reason == "stop")
     return {
         "id": item["id"],
         "suite": item["suite"],
@@ -341,9 +342,9 @@ def evaluate_on_loaded_generator(
             sub = [r for r in graded if r["suite"] == sname]
             n = len(sub)
             p = sum(1 for r in sub if r["passed"])
-            p_stock = sum(1 for r in sub if r.get("stock_t1_passed"))
-            wins = sum(1 for r in sub if r["passed"] and not r.get("stock_t1_passed"))
-            losses = sum(1 for r in sub if (not r["passed"]) and r.get("stock_t1_passed"))
+            p_stock = sum(1 for r in sub if r.get("stock_t1_passed") is True)
+            wins = sum(1 for r in sub if r["passed"] and (r.get("stock_t1_passed") is False))
+            losses = sum(1 for r in sub if (not r["passed"]) and (r.get("stock_t1_passed") is True))
 
             comp_toks = [int(r["completion_tokens"]) for r in sub]
             prompt_toks = [int(r["prompt_tokens"]) for r in sub]

@@ -47,10 +47,12 @@ def register_vllm_looped_qwen4_exp() -> None:
 
     causal_ref = "vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:LoopedQwen4ExpForCausalLM"
     cond_ref = "vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:LoopedQwen4ExpForConditionalGeneration"
-    ModelRegistry.register_model("LoopedQwen4ExpForCausalLM", causal_ref)
-    ModelRegistry.register_model("LoopedQwen4ExpForConditionalGeneration", cond_ref)
+    for cname in ("LoopedQwen4ExpForCausalLM", "LoopedQwen4MoeForCausalLM"):
+        ModelRegistry.register_model(cname, causal_ref)
+    for cname in ("LoopedQwen4ExpForConditionalGeneration", "LoopedQwen4MoeForConditionalGeneration"):
+        ModelRegistry.register_model(cname, cond_ref)
 
-    # Register vLLM V1 hybrid-cache & PLE CPU-offload mappings for LoopedQwen4Exp
+    # Register vLLM V1 hybrid-cache & PLE CPU-offload mappings for LoopedQwen4Exp / LoopedQwen4Moe
     try:
         from vllm.model_executor.models import config as _model_cfg
 
@@ -58,8 +60,10 @@ def register_vllm_looped_qwen4_exp() -> None:
         if isinstance(cfg_map, dict):
             if "Qwen4ExpForCausalLM" in cfg_map:
                 cfg_map["LoopedQwen4ExpForCausalLM"] = cfg_map["Qwen4ExpForCausalLM"]
+                cfg_map["LoopedQwen4MoeForCausalLM"] = cfg_map["Qwen4ExpForCausalLM"]
             if "Qwen4ExpForConditionalGeneration" in cfg_map:
                 cfg_map["LoopedQwen4ExpForConditionalGeneration"] = cfg_map["Qwen4ExpForConditionalGeneration"]
+                cfg_map["LoopedQwen4MoeForConditionalGeneration"] = cfg_map["Qwen4ExpForConditionalGeneration"]
     except Exception:
         pass
 
@@ -68,18 +72,25 @@ def register_vllm_looped_qwen4_exp() -> None:
 
         ngram_fields = getattr(_engram_cfg, "_NGRAM_LAYER_FIELDS", None)
         if isinstance(ngram_fields, dict):
-            ngram_fields["LoopedQwen4ExpForCausalLM"] = "ple_layer_ids"
-            ngram_fields["LoopedQwen4ExpForConditionalGeneration"] = "ple_layer_ids"
+            for cname in (
+                "LoopedQwen4ExpForCausalLM",
+                "LoopedQwen4ExpForConditionalGeneration",
+                "LoopedQwen4MoeForCausalLM",
+                "LoopedQwen4MoeForConditionalGeneration",
+            ):
+                ngram_fields[cname] = "ple_layer_ids"
     except Exception:
         pass
 
-    # When VLLM_LOOPED_CKPT is active, optionally alias stock Qwen4Exp architectures so
-    # `vllm serve Qwen/Qwen3.8-Flash-Next-FP8` works directly without --hf-overrides.
+    # When VLLM_LOOPED_CKPT is active, optionally alias stock Qwen4Exp / Qwen4Moe architectures so
+    # `vllm serve Qwen/Qwen3.8-Flash-Next-FP8` or `Qwen/Qwen4-35B-A3B-FP8` works directly without --hf-overrides.
     if os.environ.get("VLLM_LOOPED_CKPT", "").strip() and os.environ.get(
         "VLLM_LOOPED_OVERRIDE_DEFAULT_ARCH", "1"
     ).strip() not in ("0", "false", "no"):
         ModelRegistry.register_model("Qwen4ExpForCausalLM", causal_ref)
         ModelRegistry.register_model("Qwen4ExpForConditionalGeneration", cond_ref)
+        ModelRegistry.register_model("Qwen4MoeForCausalLM", causal_ref)
+        ModelRegistry.register_model("Qwen4MoeForConditionalGeneration", cond_ref)
 
 
 def register() -> None:

@@ -316,6 +316,8 @@ def run_h200_preflight_gate(
 
 
 def cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if step < 0:
+        return 0.0  # schedule has not started: never hand the optimizer a negative LR
     if step < warmup_steps:
         return float(step + 1) / float(max(1, warmup_steps))
     prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
@@ -360,6 +362,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
     ap.add_argument("--gate-lora-rank", type=int, default=8, help="Core MoE router LoRA rank")
     ap.add_argument("--mixer-layers", type=str, default="19,23,27,31")
+    ap.add_argument("--mixer-source", choices=["layer_tap", "core_exit"], default="layer_tap", help="Cross-pass mixer source ('core_exit' required for Hibana & vLLM v3 export)")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--abort-check-step", type=int, default=75)
     ap.add_argument("--abort-min-loop-gain", type=float, default=0.01)
@@ -382,13 +385,14 @@ def main() -> None:
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
+    raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+    n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", 48))
+    pin_all_floor = 75.0 if n_layers_cfg <= 40 else 125.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
     pin_spec = args.pin_layers
     if pin_spec == "auto":
-        # >=125 GiB H200/B200 pins all 32 suffix layers (87.9 GiB, ~53 GiB free); 90-110 GiB RTX PRO 6000 / H100 NVL
-        # pins looped core L16..31 (40.2 GiB + 9 GiB stem = 49.2 GiB, ~45 GiB free) per CUDA_MXFP4_TRAINING_ACCELERATION.md!
-        pin_spec = "all" if (device.type != "cuda" or vram_gib >= 125.0) else f"{args.core_start}-{args.core_end - 1}"
-    print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} pin_layers={pin_spec}", flush=True)
+        pin_spec = "all" if (device.type != "cuda" or vram_gib >= pin_all_floor) else f"{args.core_start}-{args.core_end - 1}"
+    print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} layers={n_layers_cfg} pin_layers={pin_spec}", flush=True)
 
     base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
@@ -398,19 +402,31 @@ def main() -> None:
         device=device,
         pin_layers=pin_spec,
     )
+    tcfg = base_lm.config
+    n_layers_tot = int(tcfg.num_hidden_layers)
+    assert args.core_start % 4 == 0 and args.core_end % 4 == 0 and 4 <= args.core_start < args.core_end, (
+        f"core [{args.core_start}, {args.core_end}) must sit on 4-layer block boundaries >= 4"
+    )
+    assert all((int(pid) - 1) < args.core_start for pid in (getattr(tcfg, "ple_layer_ids", None) or ())), (
+        f"All ple_layer_ids {getattr(tcfg, 'ple_layer_ids', None)} must stay inside prelude < {args.core_start}"
+    )
 
     mixer_layers = tuple(int(x) for x in args.mixer_layers.split(",") if x.strip())
     pass_choices = [int(x) for x in args.train_passes.split(",") if x.strip()]
     stop_ids = tuple(int(x) for x in args.stop_token_ids.split(",") if x.strip())
 
     loop_cfg = LoopNextConfig(
+        hidden_size=int(tcfg.hidden_size),
+        hc_count=int(tcfg.hc_count),
         core_start=args.core_start,
         core_end=args.core_end,
         num_passes=max(pass_choices),
         max_trained_passes=max(pass_choices),
         mixer_layers=mixer_layers,
+        mixer_source=args.mixer_source,
         coda_lora_layers=args.coda_lora_layers,
         gate_lora_rank=args.gate_lora_rank,
+        loop_cd_omega=0.0,  # SFT never trains or validates with LoopCD: do not serialize 0.15 as the serving default
         loop_cd_ref="first",
         delta_rms_match=bool(args.delta_rms_match),
         anchor_dropout=float(args.anchor_dropout),
@@ -420,7 +436,7 @@ def main() -> None:
         wmeta = model.load_loop_checkpoint(args.warmstart_lora, strict=False, lora_only=True)
         print(
             f"[sft-init] Surgical v4 warm-start: copied {wmeta.get('warmstart_lora_copied_tensors', 0)} "
-            f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; L{args.core_end + args.coda_lora_layers}..47 frozen)",
+            f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; L{args.core_end + args.coda_lora_layers}..{n_layers_tot - 1} frozen)",
             flush=True,
         )
     elif args.resume:
@@ -459,6 +475,14 @@ def main() -> None:
 
     model.train()
     rng = random.Random(args.seed + 100)
+    best_val_nll = float("inf")
+    if val_entries:
+        val0 = evaluate_validation_ablations(model, store, val_entries, stop_ids, device)
+        print("[val step 0]", json.dumps({k: round(v, 5) for k, v in val0.items()}), flush=True)
+        assert float(val0.get("nll_base_t1", 99.0)) < 2.0, (
+            f"[PREFLIGHT ABORT] Step-0 nll_base_t1={val0.get('nll_base_t1')} >= 2.0! Check anchor boundary / base weights."
+        )
+        best_val_nll = float(val0.get("nll_t3", val0.get("nll_t2", float("inf"))))
 
     for step in range(1, args.steps + 1):
         t_step = time.perf_counter()
@@ -474,7 +498,7 @@ def main() -> None:
                     max(1, args.steps - args.freeze_lora_steps),
                     min(args.warmup_steps, max(1, (args.steps - args.freeze_lora_steps) // 6)),
                 )
-                if args.freeze_lora_steps > 0
+                if args.freeze_lora_steps > 0 and not args.control_t1
                 else lr_mult
             )
         )
@@ -559,16 +583,26 @@ def main() -> None:
             **gdiag,
         }
 
-        if val_entries and (step % args.eval_every == 0 or step == args.abort_check_step or step == args.steps):
+        if step % args.eval_every == 0 or step == args.abort_check_step or step == args.steps:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            val_metrics = evaluate_validation_ablations(model, store, val_entries, stop_ids, device)
+            # Always write the checkpoint. Held-out metrics and the budget guard below need a "val" bucket.
+            val_metrics = evaluate_validation_ablations(model, store, val_entries, stop_ids, device) if val_entries else {}
             row_log.update({k: round(v, 5) for k, v in val_metrics.items()})
             ckpt_file = out_dir / f"ckpt_{step:04d}.safetensors"
             model.save_loop_checkpoint(ckpt_file, step=step, extra_meta={"val": val_metrics})
+            model.save_alesha_v3_checkpoint(out_dir / f"ckpt_{step:04d}_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
+            cur_nll = float(val_metrics.get("nll_t3", val_metrics.get("nll_t2", float("inf"))))
+            if cur_nll < best_val_nll:
+                best_val_nll = cur_nll
+                model.save_loop_checkpoint(out_dir / "ckpt_best.safetensors", step=step, extra_meta={"val": val_metrics})
+                model.save_alesha_v3_checkpoint(out_dir / "ckpt_best_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
+            if step == args.steps:
+                model.save_loop_checkpoint(out_dir / "ckpt_final.safetensors", step=step, extra_meta={"val": val_metrics})
+                model.save_alesha_v3_checkpoint(out_dir / "ckpt_final_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            if not args.control_t1 and step == args.abort_check_step:
+            if val_metrics and not args.control_t1 and step == args.abort_check_step:
                 if val_metrics["loop_gain_t2"] < args.abort_min_loop_gain:
                     with log_file.open("a", encoding="utf-8") as f:
                         f.write(json.dumps(row_log) + "\n")

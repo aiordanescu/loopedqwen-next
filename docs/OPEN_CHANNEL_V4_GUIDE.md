@@ -4,7 +4,7 @@ A sharp observation recently came up from folks benchmarking the released Looped
 
 We pulled the exact gate tensors across `Looped-Qwen3.8-27B` (`v3` / `v3.1`) and `Looped-Qwen3.8-Flash-Next` (`@superalesha v3` / `Merged v3.1` vs. our readout-frozen `SFT-v2.1`) to check. **The diagnosis is real — and fixable.** Better yet, fixing it unlocks the `98%` of recurrent capacity that `v3` left on the table.
 
-Here is the exact mechanistic post-mortem, drop-in code fixes, training schedule, and 4-arm evaluation protocol so anyone racing ahead on **`Qwen3.8-Flash-Next` (`qwen4_exp`)** can build and test wide-open-channel `v4` adapters immediately.
+Here is the exact mechanistic post-mortem, drop-in code fixes, training schedule, and 4-arm evaluation protocol so anyone racing ahead on **`Qwen3.8-Flash-Next` (`qwen4_exp`)** or **`Qwen4-35B-A3B` (`qwen4_moe`)** can build and test wide-open-channel `v4` adapters immediately. *(For full Hopper/Blackwell `vLLM` & Triton SFT kernel flags — UVA pinned PLE offload, FP8 QSA indexer KV, delayed-HC CuTe-DSL preservation, `fla-core`, and 3-way parallel eval sharding — see [`docs/QWEN4_ENGINE_OPTIMIZATIONS.md`](QWEN4_ENGINE_OPTIMIZATIONS.md).)*
 
 ---
 

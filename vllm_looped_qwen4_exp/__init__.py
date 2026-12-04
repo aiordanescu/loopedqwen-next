@@ -53,17 +53,29 @@ def register_vllm_looped_qwen4_exp() -> None:
         ModelRegistry.register_model(cname, cond_ref)
 
     # Register vLLM V1 hybrid-cache & PLE CPU-offload mappings for LoopedQwen4Exp / LoopedQwen4Moe
+    all_looped = (
+        "LoopedQwen4ExpForCausalLM",
+        "LoopedQwen4ExpForConditionalGeneration",
+        "LoopedQwen4MoeForCausalLM",
+        "LoopedQwen4MoeForConditionalGeneration",
+    )
     try:
         from vllm.model_executor.models import config as _model_cfg
 
         cfg_map = getattr(_model_cfg, "MODELS_CONFIG_MAP", None)
         if isinstance(cfg_map, dict):
-            if "Qwen4ExpForCausalLM" in cfg_map:
-                cfg_map["LoopedQwen4ExpForCausalLM"] = cfg_map["Qwen4ExpForCausalLM"]
-                cfg_map["LoopedQwen4MoeForCausalLM"] = cfg_map["Qwen4ExpForCausalLM"]
-            if "Qwen4ExpForConditionalGeneration" in cfg_map:
-                cfg_map["LoopedQwen4ExpForConditionalGeneration"] = cfg_map["Qwen4ExpForConditionalGeneration"]
-                cfg_map["LoopedQwen4MoeForConditionalGeneration"] = cfg_map["Qwen4ExpForConditionalGeneration"]
+            exp_c = cfg_map.get("Qwen4ExpForCausalLM") or cfg_map.get("Qwen4MoeForCausalLM")
+            moe_c = cfg_map.get("Qwen4MoeForCausalLM") or exp_c
+            if exp_c is not None:
+                cfg_map["LoopedQwen4ExpForCausalLM"] = exp_c
+            if moe_c is not None:
+                cfg_map["LoopedQwen4MoeForCausalLM"] = moe_c
+            exp_g = cfg_map.get("Qwen4ExpForConditionalGeneration") or cfg_map.get("Qwen4MoeForConditionalGeneration")
+            moe_g = cfg_map.get("Qwen4MoeForConditionalGeneration") or exp_g
+            if exp_g is not None:
+                cfg_map["LoopedQwen4ExpForConditionalGeneration"] = exp_g
+            if moe_g is not None:
+                cfg_map["LoopedQwen4MoeForConditionalGeneration"] = moe_g
     except Exception:
         pass
 
@@ -72,13 +84,25 @@ def register_vllm_looped_qwen4_exp() -> None:
 
         ngram_fields = getattr(_engram_cfg, "_NGRAM_LAYER_FIELDS", None)
         if isinstance(ngram_fields, dict):
-            for cname in (
-                "LoopedQwen4ExpForCausalLM",
-                "LoopedQwen4ExpForConditionalGeneration",
-                "LoopedQwen4MoeForCausalLM",
-                "LoopedQwen4MoeForConditionalGeneration",
+            ple_field = (
+                ngram_fields.get("Qwen4MoeForCausalLM")
+                or ngram_fields.get("Qwen4ExpForCausalLM")
+                or "ple_layer_ids"
+            )
+            for cname in all_looped:
+                ngram_fields[cname] = ple_field
+
+        for attr_val in vars(_engram_cfg).values():
+            if isinstance(attr_val, dict) and (
+                "Qwen4ExpForCausalLM" in attr_val or "Qwen4MoeForCausalLM" in attr_val
             ):
-                ngram_fields[cname] = "ple_layer_ids"
+                ref_val = attr_val.get("Qwen4MoeForCausalLM", attr_val.get("Qwen4ExpForCausalLM"))
+                for cname in all_looped:
+                    attr_val.setdefault(cname, ref_val)
+            elif isinstance(attr_val, set) and (
+                "Qwen4ExpForCausalLM" in attr_val or "Qwen4MoeForCausalLM" in attr_val
+            ):
+                attr_val.update(all_looped)
     except Exception:
         pass
 

@@ -216,9 +216,10 @@ fi
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[dry-run] Planned launch command:"
   echo "  VLLM_LOOPED_CKPT='${CKPT_SPEC}' VLLM_LOOPED_NUM_PASSES=${NUM_PASSES} VLLM_LOOPED_CD_OMEGA=${CD_OMEGA} \\"
-  echo "  vllm serve ${BASE_MODEL} --hf-overrides '{\"architectures\":[\"LoopedQwen4ExpForCausalLM\"]}' \\"
-  echo "    --engram-config '{\"cpu_offload\": true}' --tensor-parallel-size ${TP_SIZE} \\"
-  echo "    --gpu-memory-utilization ${GPU_MEM_UTIL} --max-model-len ${MAX_MODEL_LEN} --host ${HOST} --port ${PORT}"
+  echo "  vllm serve ${BASE_MODEL} --trust-remote-code --hf-overrides '{\"architectures\":[\"LoopedQwen4ExpForCausalLM\"]}' \\"
+  echo "    --engram-config '{\"cpu_offload\": true}' --attention-config '{\"indexer_kv_dtype\": \"fp8\"}' \\"
+  echo "    --additional-config '{\"gdn_prefill_backend\": \"triton\"}' --compilation-config '{\"mode\": 0, \"cudagraph_mode\": \"FULL_DECODE_ONLY\"}' \\"
+  echo "    --tensor-parallel-size ${TP_SIZE} --gpu-memory-utilization ${GPU_MEM_UTIL} --max-model-len ${MAX_MODEL_LEN} --host ${HOST} --port ${PORT}"
   exit 0
 fi
 
@@ -332,12 +333,16 @@ done
 CMD=(
   "$PY_BIN" -m vllm.entrypoints.openai.api_server
   --model "\$MODEL"
+  --trust-remote-code
   --hf-overrides '{"architectures":["LoopedQwen4ExpForCausalLM"]}'
   --engram-config '{"cpu_offload": true}'
+  --attention-config '{"indexer_kv_dtype": "fp8"}'
+  --additional-config '{"gdn_prefill_backend": "triton"}'
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
   --tensor-parallel-size "\$TP"
   --gpu-memory-utilization "\$GMEM"
-  --max-num-batched-tokens 4096
-  --max-num-seqs 24
+  --max-num-batched-tokens 16384
+  --max-num-seqs 64
   --max-model-len "\$MAX_LEN"
   --host "\$HOST"
   --port "\$PORT"

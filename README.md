@@ -63,11 +63,15 @@ pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0"
 pip install --no-deps "git+https://github.com/jasontitus/loopedqwen-next.git"
 
 vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
+  --trust-remote-code \
   --hf-overrides '{"architectures": ["LoopedQwen4ExpForCausalLM"]}' \
   --engram-config '{"cpu_offload": true}' \
+  --attention-config '{"indexer_kv_dtype": "fp8"}' \
+  --additional-config '{"gdn_prefill_backend": "triton"}' \
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
   --gpu-memory-utilization 0.965 \
-  --max-num-batched-tokens 4096 \
-  --max-num-seqs 24 \
+  --max-num-batched-tokens 16384 \
+  --max-num-seqs 64 \
   --max-model-len 26624
 
 python scripts/quickstart_try.py --base-url http://127.0.0.1:8000/v1
@@ -131,6 +135,7 @@ See [`docs/PROGRESS_2026-11-30.md`](docs/PROGRESS_2026-11-30.md) and [`results/f
 Want to train a `v4` Wide-Open-Channel adapter on `Qwen3.8-Flash-Next` (`25%–60%` active state carry vs. `1%–2%` in `v3`) — **either as a fast `140`-step (`~2.2h` / `~$9`) surgical tune on an existing `v3` adapter (`--warmstart-lora`) or a clean `350`-step (`~5.5h` / `~$21`) two-phase run from scratch** — and benchmark it against `1-Pass Same-LoRA` (`VLLM_LOOPED_CONTROL_T1=1`)?
 
 👉 **Step-by-step instructions, commands, and 4-arm evaluation protocol:** [`docs/OPEN_CHANNEL_V4_GUIDE.md`](docs/OPEN_CHANNEL_V4_GUIDE.md)
+👉 **Hopper/Blackwell `vLLM` & PyTorch/Triton Engine Optimization Playbook (`qwen4_moe` / `qwen4_exp`):** [`docs/QWEN4_ENGINE_OPTIMIZATIONS.md`](docs/QWEN4_ENGINE_OPTIMIZATIONS.md)
 
 ---
 

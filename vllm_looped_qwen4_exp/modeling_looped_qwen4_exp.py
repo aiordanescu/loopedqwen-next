@@ -373,7 +373,7 @@ def attach_or_update_qwen4_layer_loras(
     pfx = f"layers.{layer_idx}"
     is_row_tp = tp_size > 1
 
-    def _fold(subkey: str, shard_mode: str, col_blocks=None):
+    def _fold(subkey: str, shard_mode: str, col_blocks=None, num_heads=None):
         pair = fold_lora_pair_tp(
             tensors,
             f"{pfx}.{subkey}",
@@ -386,6 +386,7 @@ def attach_or_update_qwen4_layer_loras(
             tp_size=tp_size,
             shard_mode=shard_mode,
             col_blocks=col_blocks,
+            num_heads=num_heads,
             dtype=dtype,
         )
         return (pair[0].to(device), pair[1].to(device)) if pair is not None else None
@@ -396,7 +397,7 @@ def attach_or_update_qwen4_layer_loras(
             return
         cur = getattr(parent, attr)
         if isinstance(cur, SlicedLoRALinear):
-            cur.update_slices_(slices)
+            cur.update_slices_(slices, allow_partial=True)
         else:
             setattr(
                 parent,
@@ -460,8 +461,8 @@ def attach_or_update_qwen4_layer_loras(
         kv_local = (max(1, text_cfg.num_key_value_heads // tp_size)) * text_cfg.head_dim
 
         pq = _fold("self_attn.q_proj", "col")
-        pk = _fold("self_attn.k_proj", "col")
-        pv = _fold("self_attn.v_proj", "col")
+        pk = _fold("self_attn.k_proj", "col", num_heads=text_cfg.num_key_value_heads)
+        pv = _fold("self_attn.v_proj", "col", num_heads=text_cfg.num_key_value_heads)
         if hasattr(sa, "qkv_proj"):
             sl_qkv = []
             if pq is not None:
@@ -519,7 +520,7 @@ def attach_or_update_qwen4_layer_loras(
         r_slices = [(0, n_exp, pr[0], pr[1])]
         cur_gate = layer.mlp.gate
         if isinstance(cur_gate, SlicedTopKRouter):
-            cur_gate.lora_linear.update_slices_(r_slices)
+            cur_gate.lora_linear.update_slices_(r_slices, allow_partial=True)
             attached += 1
         elif hasattr(cur_gate, "top_k") and hasattr(cur_gate, "norm_topk_prob"):
             lin = nn.Linear(
@@ -641,6 +642,17 @@ class LoopedQwen4ExpController(nn.Module):
         tensors = _normalize_vllm_ckpt_tensors(raw_tensors, self.rcfg)
         T = 1 if self.rcfg.control_t1 else self.rcfg.num_passes
         total_attached = 0
+
+        # Zero any pre-existing SlicedLoRALinear wrappers so subset hot-reloads never retain stale weights
+        for lyr in self.base_layers:
+            for m in lyr.modules():
+                if isinstance(m, SlicedLoRALinear):
+                    m.zero_slices_()
+        for pass_list in self.extra_pass_layers:
+            for lyr in pass_list:
+                for m in lyr.modules():
+                    if isinstance(m, SlicedLoRALinear):
+                        m.zero_slices_()
 
         if self.rcfg.control_t1:
             # Single-pass LoRA control (48 layers total): attach Core LoRAs (p_idx=0, rem_idx=0)

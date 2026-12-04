@@ -1665,6 +1665,46 @@ def test_sliced_lora_linear_fused_addmm_parity_and_ptr_invariance():
         fused_mod._fused_b_t.data_ptr(),
     ) == ptrs
 
+    # Adversarial checks: broadcast rejection, atomic update_slices_, TP=4 KV replication, output_partition_sizes, meta->to_empty, empty TP batch
+    from vllm_looped_qwen4_exp.layers import fold_lora_pair_tp
+
+    for bad in (
+        [(0, 32, torch.randn(64, 4, dtype=torch.bfloat16), torch.ones(4, 1, dtype=torch.bfloat16))],  # (4,1) broadcast
+        [(-32, 0, torch.randn(64, 4, dtype=torch.bfloat16), torch.randn(4, 32, dtype=torch.bfloat16))],
+        [(0, 48, torch.randn(64, 4, dtype=torch.bfloat16), torch.randn(4, 48, dtype=torch.bfloat16)), (32, 80, torch.randn(64, 4, dtype=torch.bfloat16), torch.randn(4, 48, dtype=torch.bfloat16))],
+    ):
+        try:
+            SlicedLoRALinear(base, bad)
+            raise AssertionError("Expected ValueError on invalid slices")
+        except ValueError:
+            pass
+
+    a0_snap = fused_mod.a_t_0.clone()
+    try:
+        fused_mod.update_slices_([slices[0], (32, 64, slices[1][2], torch.ones(8, 1, dtype=torch.bfloat16)), slices[2]], allow_partial=False)
+        raise AssertionError("Expected ValueError on mismatched slice 1")
+    except ValueError:
+        assert torch.equal(fused_mod.a_t_0, a0_snap)
+
+    # TP=4 GQA KV replication (num_key_value_heads=2, head_dim=256 -> 512 total rows, replicated across pairs of TP ranks -> 256 per rank)
+    kv_t = {"k.lora_a": torch.randn(8, 64), "k.lora_b": torch.randn(512, 8)}
+    _, b_rk0 = fold_lora_pair_tp(kv_t, "k", tp_rank=0, tp_size=4, shard_mode="col", num_heads=2)
+    _, b_rk1 = fold_lora_pair_tp(kv_t, "k", tp_rank=1, tp_size=4, shard_mode="col", num_heads=2)
+    _, b_rk2 = fold_lora_pair_tp(kv_t, "k", tp_rank=2, tp_size=4, shard_mode="col", num_heads=2)
+    assert b_rk0.shape == (8, 256) and torch.equal(b_rk0, b_rk1) and not torch.equal(b_rk0, b_rk2)
+
+    # Empty N=0 batch with all_reduce_rank_hidden=True never calls vllm.distributed
+    tp_row = SlicedLoRALinear(base, [(0, 96, torch.randn(64, 8, dtype=torch.bfloat16), torch.randn(8, 96, dtype=torch.bfloat16))], all_reduce_rank_hidden=True)
+    assert tp_row(torch.empty((0, 64), dtype=torch.bfloat16)).shape == (0, 96)
+
+    with torch.device("meta"):
+        mb = torch.nn.Linear(64, 96, bias=False, dtype=torch.bfloat16)
+        ms = SlicedLoRALinear(mb, [(0, 32, torch.empty(64, 4, dtype=torch.bfloat16), torch.empty(4, 32, dtype=torch.bfloat16))])
+    ms.to_empty(device="cpu")
+    ms.base.weight.data.zero_()
+    assert torch.equal(ms(x_p), torch.zeros(9, 96, dtype=torch.bfloat16))
+
+
 
 
 

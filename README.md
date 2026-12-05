@@ -115,10 +115,13 @@ unchanged from their Hugging Face repos.
 |---|---|---|---|
 | **Strix Halo** (Ryzen AI Max+ 395, 128 GB) | [Talus fork](https://github.com/aiordanescu/talus-public) (branch `strix`; [docs](https://github.com/aiordanescu/talus-public/blob/strix/docs/LOOPED.md), [Docker build](https://github.com/aiordanescu/talus-public/tree/strix/deploy/strix-halo)) | Flash-Next `ckpt_final`, T=2 | ~52 code / ~38 prose tok/s (68 / 50) |
 | | | Qwen4-35B-A3B `ckpt_best_alesha_v3`, T=3 | ~55 code / ~43 prose tok/s (97 / 73) |
-| **Radeon RX 6900 XT** (16 GB + 64 GB RAM; built for other RX 6000 cards and compiled for CUDA, both untested) | [Strata fork](https://github.com/aiordanescu/Strata) (branch `qwen4-titus-loop`, Strata v0.2.27; [docs and quickstart](https://github.com/aiordanescu/Strata/blob/qwen4-titus-loop/docs/QWEN4_TITUS_LOOP.md)) | Qwen4-35B-A3B `ckpt_best_alesha_v3`, T=3 | 34 tok/s decode, 250 tok/s prompt (60 / 427) |
+| **Radeon RX 6900 XT** (16 GB + 64 GB RAM; built for other RX 6000 cards, untested) | [Strata fork](https://github.com/aiordanescu/Strata) (branch `qwen4-titus-loop`, Strata v0.2.27, the `.strata` pack engine; [docs and quickstart](https://github.com/aiordanescu/Strata/blob/qwen4-titus-loop/docs/QWEN4_TITUS_LOOP.md)) | Qwen4-35B-A3B `ckpt_best_alesha_v3`, T=3, MTP drafter on | 34 code / 30 prose tok/s, 39 on thinking prompts (44 / 54) |
+| **NVIDIA RTX 5080** (16 GB, Windows, CUDA 13.4; run by [cobra91](https://github.com/Niko1221/Strata/issues/8066#issuecomment-7444568874)) | the same Strata fork | Qwen4-35B-A3B `ckpt_best_alesha_v3`, T=3, MTP drafter on | 84–95 tok/s (51 without the drafter) |
 
 On both, every adapter tensor loads, output with the adapter off is byte-identical to stock, and T=1 matches stock.
-Speculative decoding stays exact under the loop on Talus. Quality numbers are this repo's scorecards. Upstream
+Speculative decoding (the MTP drafter) stays on and exact under the loop on both. Quality numbers are this repo's
+scorecards; a re-run of the Qwen4 LiveCodeBench v6 and AIME 2025 suites on these ports (34/60 → 38/60 on Talus, AIME a
+tie) is in the two docs linked above. Upstream
 proposals: [nsbradley88/talus-public#16](https://github.com/nsbradley88/talus-public/pull/16) and
 [Niko1221/Strata#8066](https://github.com/Niko1221/Strata/issues/8066).
 

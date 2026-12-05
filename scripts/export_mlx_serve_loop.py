@@ -45,6 +45,19 @@ def main() -> None:
     ap.add_argument("--cd-omega", type=float, default=None, help="LoopCD omega override (defaults to checkpoint config)")
     ap.add_argument("--cd-ref", choices=["first", "prev"], default=None, help="LoopCD reference override (defaults to checkpoint config)")
     ap.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    ap.add_argument(
+        "--strip-zero-loras",
+        action="store_true",
+        help="Omit LoRA (a_t, b_eff_t) pairs whose folded b_eff_t is exact zero (e.g. Open-Channel Phase A checkpoints)",
+    )
+    ap.add_argument(
+        "--sushi-compat",
+        action="store_true",
+        help=(
+            "Export for beamivalice/sushi v1.9.x qwen4_loop.zig key whitelist: fold tanh(gm), tanh(gamma), and "
+            "1+tanh(dkappa) directly into gm/gamma/one_plus_dkappa and omit extra v4 *_tanh safetensors keys"
+        ),
+    )
     args = ap.parse_args()
 
     ckpt_path, meta_path = resolve_checkpoint_spec(str(args.ckpt))
@@ -84,10 +97,13 @@ def main() -> None:
             gs = gs + raw["workspace_entry.g_state_pass"][p_eff].float() + raw["workspace_entry.g_state_rem"][r_eff].float()
             gm = gm + raw["workspace_entry.g_mix_pass"][p_eff].float() + raw["workspace_entry.g_mix_rem"][r_eff].float()
         exported[f"pass.{p}.workspace_entry.gs_tanh"] = torch.tanh(gs).contiguous()
-        exported[f"pass.{p}.workspace_entry.gm"] = gm.contiguous()
-        if lcfg.delta_rms_match:
-            # v4: the raw value stays under the legacy key; the folded value gets its own key.
-            exported[f"pass.{p}.workspace_entry.gm_tanh"] = torch.tanh(gm).contiguous()
+        if args.sushi_compat and lcfg.delta_rms_match:
+            exported[f"pass.{p}.workspace_entry.gm"] = torch.tanh(gm).contiguous()
+        else:
+            exported[f"pass.{p}.workspace_entry.gm"] = gm.contiguous()
+            if lcfg.delta_rms_match:
+                # v4: the raw value stays under the legacy key; the folded value gets its own key.
+                exported[f"pass.{p}.workspace_entry.gm_tanh"] = torch.tanh(gm).contiguous()
 
     # 2. Pre-fold `GroupedCrossPassMixer` per macro-block boundary & pass `p = 1 .. T - 1`
     for lid in lcfg.mixer_layers:
@@ -102,14 +118,19 @@ def main() -> None:
             if f"{pfx}.gamma_pass" in raw:
                 g = g + raw[f"{pfx}.gamma_pass"][p_eff].float() + raw[f"{pfx}.gamma_rem"][r_eff].float()
                 dk = dk + raw[f"{pfx}.dkappa_pass"][p_eff].float() + raw[f"{pfx}.dkappa_rem"][r_eff].float()
-            exported[f"pass.{p}.mixer.{lid}.gamma"] = g.contiguous()
-            exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa"] = (1.0 + dk).contiguous()
-            if lcfg.delta_rms_match:
-                exported[f"pass.{p}.mixer.{lid}.gamma_tanh"] = torch.tanh(g).contiguous()
-                exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"] = (1.0 + torch.tanh(dk)).contiguous()
+            if args.sushi_compat and lcfg.delta_rms_match:
+                exported[f"pass.{p}.mixer.{lid}.gamma"] = torch.tanh(g).contiguous()
+                exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa"] = (1.0 + torch.tanh(dk)).contiguous()
+            else:
+                exported[f"pass.{p}.mixer.{lid}.gamma"] = g.contiguous()
+                exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa"] = (1.0 + dk).contiguous()
+                if lcfg.delta_rms_match:
+                    exported[f"pass.{p}.mixer.{lid}.gamma_tanh"] = torch.tanh(g).contiguous()
+                    exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"] = (1.0 + torch.tanh(dk)).contiguous()
 
     # 3. Pre-fold Core (`p = 1..T-1`) and Coda Stem LoRA pairs `(A.T, B_eff.T)`
     lora_bases = sorted({k[: -len(".lora_a")] for k in raw if k.endswith(".lora_a")})
+    emitted_coda_max_lid = -1
     for base_k in lora_bases:
         a = raw[f"{base_k}.lora_a"].float()
         b = raw[f"{base_k}.lora_b"].float()
@@ -123,12 +144,22 @@ def main() -> None:
                 if f"{base_k}.pass_delta" in raw:
                     gate = gate + raw[f"{base_k}.pass_delta"][p_eff].float() + raw[f"{base_k}.rem_delta"][r_eff].float()
                 b_eff = (b * (gate.unsqueeze(0) * scale)).to(out_dt)
+                if args.strip_zero_loras and int(torch.count_nonzero(b_eff).item()) == 0:
+                    continue
                 exported[f"pass.{p}.{base_k}.a_t"] = a.to(out_dt).t().contiguous()
                 exported[f"pass.{p}.{base_k}.b_eff_t"] = b_eff.t().contiguous()
         else:
             b_eff = (b * scale).to(out_dt)
+            if args.strip_zero_loras and int(torch.count_nonzero(b_eff).item()) == 0:
+                continue
+            emitted_coda_max_lid = max(emitted_coda_max_lid, lid)
             exported[f"coda.{base_k}.a_t"] = a.to(out_dt).t().contiguous()
             exported[f"coda.{base_k}.b_eff_t"] = b_eff.t().contiguous()
+
+    if args.strip_zero_loras:
+        coda_lora_layers_out = (emitted_coda_max_lid - lcfg.core_end + 1) if emitted_coda_max_lid >= lcfg.core_end else 0
+    else:
+        coda_lora_layers_out = lcfg.coda_lora_layers
 
     for bk, bt in bridges.items():
         exported[bk] = bt.to(out_dt).contiguous() if bt.ndim >= 2 else bt.float().contiguous()
@@ -153,8 +184,10 @@ def main() -> None:
         "mixer_source": lcfg.mixer_source,
         "s_hat_mode": lcfg.s_hat_mode,
         "delta_rms_match": bool(lcfg.delta_rms_match),
+        "sushi_compat": bool(args.sushi_compat),
+        "strip_zero_loras": bool(args.strip_zero_loras),
         "max_trained_passes": int(lcfg.max_trained_passes),
-        "coda_lora_layers": lcfg.coda_lora_layers,
+        "coda_lora_layers": int(coda_lora_layers_out),
         "gate_lora_rank": lcfg.gate_lora_rank,
         "coda_gate_lora_rank": lcfg.coda_gate_lora_rank,
         "loop_cd_omega": cd_omega,

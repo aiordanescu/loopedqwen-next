@@ -1705,6 +1705,53 @@ def test_sliced_lora_linear_fused_addmm_parity_and_ptr_invariance():
     assert torch.equal(ms(x_p), torch.zeros(9, 96, dtype=torch.bfloat16))
 
 
+def test_loop_quant_ignored_layers_propagation():
+    """Extra loop-pass layers inherit pass-0 modules_to_not_convert across CausalLM & ConditionalGeneration."""
+    from types import SimpleNamespace
+    from vllm_looped_qwen4_exp.layers import loop_quant_ignored_layers
+
+    orig_list = [
+        "model.language_model.layers.16.mlp.shared_expert.down_proj",
+        "model.language_model.layers.16.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.17.mlp.shared_expert.down_proj",
+        "layers.16.mlp.shared_expert_gate",
+        "model.language_model.layers.16",
+        "vision_model.encoder.layers.16.self_attn.q_proj",
+    ]
+    qcfg = SimpleNamespace(ignored_layers=orig_list, exclude_modules=["model.layers.16.mlp.gate"])
+    vcfg = SimpleNamespace(quant_config=qcfg)
+
+    for extra_prefix in ("model.loop_pass_a.layers.16", "language_model.loop_pass_a.layers.16"):
+        with loop_quant_ignored_layers(vcfg, 16, extra_prefix):
+            assert qcfg.ignored_layers is orig_list
+            assert f"{extra_prefix}.mlp.shared_expert.down_proj" in orig_list
+            assert f"{extra_prefix}.mlp.shared_expert.gate_proj" in orig_list
+            assert f"{extra_prefix}.mlp.shared_expert_gate" in orig_list
+            assert extra_prefix in orig_list
+            assert f"{extra_prefix}.self_attn.q_proj" not in orig_list
+            assert f"{extra_prefix}.mlp.gate" in qcfg.exclude_modules
+            assert len(orig_list) == 10
+        assert qcfg.ignored_layers is orig_list and len(orig_list) == 6
+        assert len(qcfg.exclude_modules) == 1
+
+    # Restoration on exception + set/tuple/None handling
+    try:
+        with loop_quant_ignored_layers(vcfg, 16, "language_model.loop_pass_b.layers.16"):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert len(orig_list) == 6 and len(qcfg.exclude_modules) == 1
+
+    qcfg_set = SimpleNamespace(ignored_layers={"model.language_model.layers.16.mlp.shared_expert.down_proj"})
+    vcfg_set = SimpleNamespace(quant_config=qcfg_set)
+    with loop_quant_ignored_layers(vcfg_set, 16, "model.loop_pass_a.layers.16"):
+        assert "model.loop_pass_a.layers.16.mlp.shared_expert.down_proj" in qcfg_set.ignored_layers
+    assert len(qcfg_set.ignored_layers) == 1
+
+    with loop_quant_ignored_layers(SimpleNamespace(quant_config=None), 16, "model.loop_pass_a.layers.16"):
+        pass
+
+
 
 
 

@@ -32,6 +32,7 @@ from .layers import (
     SlicedLoRALinear,
     SlicedTopKRouter,
     fold_lora_pair_tp,
+    loop_quant_ignored_layers,
     rms_match_fp32,
 )
 
@@ -904,11 +905,13 @@ def _define_vllm_classes():
 
                     _qwen3_next_mod.FusedMoEFactory = _shared_moe_factory
                     try:
-                        dst_layer = DecoderLayerCls(**lkw)
+                        with loop_quant_ignored_layers(vllm_config, lid, extra_prefix):
+                            dst_layer = DecoderLayerCls(**lkw)
                     finally:
                         _qwen3_next_mod.FusedMoEFactory = orig_factory
                 else:
-                    dst_layer = DecoderLayerCls(**lkw)
+                    with loop_quant_ignored_layers(vllm_config, lid, extra_prefix):
+                        dst_layer = DecoderLayerCls(**lkw)
 
                 # Share 2.51 GiB 512-expert buffers immediately one layer at a time so 1x H200 never spikes +40 GiB!
                 share_qwen4_decoder_layer_weights(dst_layer, trunk.layers[lid])
